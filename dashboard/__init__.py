@@ -1,0 +1,1 @@
+"""Kanboard dashboard subpackage."""

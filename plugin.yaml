@@ -1,0 +1,30 @@
+name: kanboard
+label: Kanboard
+kind: standalone
+version: 0.1.0
+author: StartNight
+homepage: https://github.com/StartNight/hermes-kanboard
+description: >
+  Interactive Kanboard plugin for Hermes Desktop, Web Dashboard, and Agents:
+  full-fill 16-color swimlane × column board, native search list view, project
+  settings (columns/swimlanes/categories), task CRUD with subtasks, comments,
+  tags, attachments, links, and 8 Kanboard Agent tools. No iframe required.
+requires_hermes: ">=1.1.0"
+provides_tools:
+  - kanboard_add_comment
+  - kanboard_create_task
+  - kanboard_get_task
+  - kanboard_manage_subtask
+  - kanboard_move_task
+  - kanboard_overview
+  - kanboard_search_tasks
+  - kanboard_update_task
+provides_hooks: []
+requires_env:
+  - name: KANBOARD_URL
+    description: "Kanboard base URL, e.g. http://your-kanboard:8080"
+  - name: KANBOARD_API_TOKEN
+    description: "Kanboard API token (created under Settings → API)"
+  - name: KANBOARD_USER_ID
+    description: "Optional: Kanboard user id shown as “me” in 我的任务 (defaults to the first user)"
+    required: false

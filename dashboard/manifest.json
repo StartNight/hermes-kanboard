@@ -1,0 +1,11 @@
+{
+  "name": "kanboard",
+  "label": "Kanboard",
+  "description": "Kanboard board for Hermes: overview, project list, swimlane x column board, task detail & JSON-RPC API.",
+  "icon": "KanbanSquare",
+  "version": "0.1.0",
+  "tab": { "path": "/kanboard", "position": "after:kanban" },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}
