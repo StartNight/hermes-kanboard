@@ -217,6 +217,26 @@ def _hours(value: Any) -> Optional[Any]:
 # ---------------------------------------------------------------------------
 
 
+def _refresh_stale_opener() -> None:
+    """Keep urllib's lazily cached global opener aligned with current proxy settings.
+
+    ``urllib.request.urlopen`` builds ``urllib.request._opener`` on first use and keeps
+    its ``ProxyHandler`` forever. In a long-lived host process (e.g. Hermes gateway or
+    plugin host) that first called ``urlopen`` while a local proxy was up, later calls
+    keep dialling that dead proxy port after the proxy exits or changes port, failing
+    with ``Connection refused`` even though ``getproxies()`` no longer returns it.
+    """
+    opener = getattr(urllib.request, "_opener", None)
+    if opener is None:
+        return
+    proxies = urllib.request.getproxies()
+    for handler in getattr(opener, "handlers", ()):
+        if isinstance(handler, urllib.request.ProxyHandler):
+            if (getattr(handler, "proxies", None) or {}) != proxies:
+                urllib.request.install_opener(urllib.request.build_opener())
+            return
+
+
 def _call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = RPC_TIMEOUT) -> Any:
     """Perform one Kanboard JSON-RPC request; raise :class:`KanboardError` on failure."""
     url = _url()
@@ -245,6 +265,7 @@ def _call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float =
     )
 
     try:
+        _refresh_stale_opener()
         with urllib.request.urlopen(request, timeout=timeout) as response:
             status = _as_int(getattr(response, "status", 200), 200)
             if status != 200:

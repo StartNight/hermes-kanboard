@@ -159,3 +159,39 @@ def test_non_http_url_scheme_rejected(monkeypatch, api):
     with pytest.raises(api.KanboardError) as excinfo:
         api._call("getVersion")
     assert "http://" in str(excinfo.value)
+
+
+def test_call_recovers_when_global_opener_holds_dead_proxy(monkeypatch, api):
+    """A cached ProxyHandler pointing at a dead local proxy must not break urlopen."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = b'{"jsonrpc":"2.0","result":"v1.2.58","id":1}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        dead_proxy = "http://127.0.0.1:9"
+        stale = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": dead_proxy, "https": dead_proxy})
+        )
+        monkeypatch.setattr(api.urllib.request, "_opener", stale)
+        monkeypatch.setattr(api.urllib.request, "getproxies", lambda: {})
+        with api.use_scoped_env(url=url, token="test-token"):
+            assert api._call("getVersion") == "v1.2.58"
+        assert urllib.request._opener is not stale
+    finally:
+        server.shutdown()
+        server.server_close()
