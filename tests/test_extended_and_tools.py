@@ -13,14 +13,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from conftest import FAKE_TOKEN, FAKE_URL
+from conftest import FAKE_TOKEN, FAKE_URL, make_test_app
 
 PREFIX = "/api/plugins/kanboard"
 ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture()
-def kanboard_env(monkeypatch, api):
+def kanboard_env(monkeypatch, api, dashboard_services):
     calls: List[tuple[str, Dict[str, Any]]] = []
 
     def fake_call(method: str, params: Dict[str, Any] | None = None, timeout: float = 8.0) -> Any:
@@ -119,8 +119,12 @@ def kanboard_env(monkeypatch, api):
         return True
 
     monkeypatch.setattr(api, "_call", fake_call)
-    app = FastAPI()
-    app.include_router(api.router, prefix=PREFIX)
+    app = make_test_app(
+        api,
+        dashboard_services,
+        prefix=PREFIX,
+        desktop_principal={"purpose": "native-http", "profile_id": "default"},
+    )
     return api, TestClient(app), calls
 
 

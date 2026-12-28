@@ -128,9 +128,11 @@ KANBOARD_API_TOKEN=your-api-token
 
 ## 后端 HTTP 接口一览
 
-所有接口挂载于 `/api/plugins/kanboard/`，均采用同步 `def` 处理函数（由 FastAPI 调度至工作线程池执行阻塞式 `urllib.request` 调用，不阻塞事件循环）。
+所有接口通过 Hermes 官方 `dashboard_backend`（`DashboardBackend` 协议）挂载于 `/api/plugins/kanboard/`，均采用同步 `def` 处理函数（由 FastAPI 调度至工作线程池执行阻塞式 `urllib.request` 调用，不阻塞事件循环）。
 
-读取接口默认带 **30 秒缓存**（传入 `?refresh=1` 可强制刷新）；所有写接口执行成功后自动失效缓存；任何上游异常均折叠为 HTTP 200 及 `{"ok": false, "error": "...", "detail": "..."}`，不向前端抛出 500，且错误响应永不缓存。
+- **请求级 Profile 凭据隔离**：每个 HTTP 处理函数均在请求内从 `services.services.secrets` 读取当前 Profile 作用域内的 `KANBOARD_URL`、`KANBOARD_API_TOKEN` 与 `KANBOARD_USER_ID`，不再回退进程级 `os.environ`，并在工作线程池中显式透传作用域。
+- **读写权限边界**：Web 控制台标签页仅提供只读浏览；所有写入路由（`POST` / `PATCH` / `PUT` / `DELETE`）均在服务端强制校验授权的 Hermes 桌面端会话并拒绝带浏览器 `Origin` / `Sec-Fetch-*` / `Cookie` 头的请求，未授权或来自 Web 控制台的写请求一律返回 HTTP 403。
+- **默认语言与缓存**：后端默认返回英文错误提示与标签，前端 Web 控制台及桌面端均默认英文并随界面语言切换中文。读取接口默认带 **30 秒按 Profile 隔离的缓存**（传入 `?refresh=1` 可强制刷新）；所有写接口执行成功后自动失效缓存；任何上游异常均折叠为 HTTP 200 及 `{"ok": false, "error": "...", "detail": "..."}`，不向前端抛出 500，且错误响应永不缓存。
 
 ### 读取接口
 
@@ -146,7 +148,7 @@ KANBOARD_API_TOKEN=your-api-token
 | `GET /file/{file_id}` | 以 Base64 JSON 形式下载任务附件 |
 | `GET /project/{project_id}` | 兼容 v1 的旧路由别名，等价于 `/board/{project_id}` |
 
-### 写入接口
+### 写入接口（仅限授权的 Hermes 桌面端调用；Web 控制台返回 HTTP 403）
 
 | 路由 | 说明 |
 |---|---|
@@ -206,7 +208,9 @@ node --check desktop/plugin.js && node --check dashboard/dist/index.js
 
 ## 安全说明
 
-- 仓库中不包含任何真实服务器地址、凭据或个人业务数据；Agent 工具通过 `hermes_sdk` 的 `ctx.services.secrets` 读取当前 Profile 作用域内的 `KANBOARD_URL` 与 `KANBOARD_API_TOKEN`，不读取磁盘文件或跨 Profile 共享密钥。
+- 仓库中不包含任何真实服务器地址、凭据或个人业务数据；Agent 工具通过 `hermes_sdk` 的 `ctx.services.secrets` 读取当前 Profile 作用域内的 `KANBOARD_URL` 与 `KANBOARD_API_TOKEN`，HTTP 路由通过 `dashboard_backend` 在每个请求内读取 `services.services.secrets`，全程不回退 `os.environ`、不读取磁盘文件、不跨 Profile 共享密钥或缓存。
+- **读写表面分离**：Web 控制台（`dashboard/dist/index.js`）仅用于只读浏览；所有写入 HTTP 接口均受服务端依赖保护，要求合法的 Hermes 桌面端原生/托管授权并拒绝浏览器来源请求（返回 HTTP 403），不信任任何客户端自定义请求头。
+- **重定向防护与隔离客户端**：JSON-RPC 客户端使用模块私有 `urllib.request` Opener（绝不修改进程全局 `urllib.request.install_opener`），在系统代理变化时自动刷新并拒绝一切 3xx 及跨源重定向，避免 HTTP Basic 令牌被带往其他主机或端口。
 - **网络与权限披露**：插件仅向用户配置的 `KANBOARD_URL/jsonrpc.php` 发起 HTTP Basic 认证（携带 `KANBOARD_API_TOKEN`）的 JSON-RPC 请求；支持对项目、列、泳道、分类、任务、子任务、评论、标签、关联与附件执行读取、创建、修改及删除操作；无遥测、无外部第三方服务调用、无后台常驻进程、无 Shell 命令执行。
 - **非官方声明**：本项目为社区非官方插件，与 Kanboard 官方及 Nous Research 均无隶属或背书关系。
 - 后端强制校验 `KANBOARD_URL` 与外部链接仅允许 `http://` / `https://` 协议，附件上传校验合法 Base64 并限制单文件不超过 8 MB。

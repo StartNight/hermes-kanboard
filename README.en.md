@@ -126,9 +126,11 @@ Restart the Hermes Gateway (and Desktop app / Web Dashboard if running). **Kanbo
 
 ## HTTP API Reference
 
-All endpoints are mounted under `/api/plugins/kanboard/` as synchronous `def` handlers so FastAPI executes blocking `urllib.request` calls in its worker threadpool without blocking the event loop.
+All endpoints are mounted under `/api/plugins/kanboard/` through Hermes's `dashboard_backend` (`DashboardBackend` protocol) as synchronous `def` handlers so FastAPI executes blocking `urllib.request` calls in its worker threadpool without blocking the event loop.
 
-Read routes use a **30-second TTL cache** (bypass with `?refresh=1`). All successful write routes invalidate the cache. Upstream failures are folded into HTTP 200 `{"ok": false, "error": "...", "detail": "..."}` so the UI always degrades gracefully; error responses are never cached.
+- **Per-request profile-scoped secrets:** Every HTTP handler resolves `services.services.secrets` inside the request for the active profile (`KANBOARD_URL`, `KANBOARD_API_TOKEN`, `KANBOARD_USER_ID`), propagates that scope to worker threads via `contextvars`, and never falls back to process-wide `os.environ`.
+- **Read-only Web vs Desktop writes:** The Web Dashboard tab is strictly read-only. Every mutating route (`POST`, `PATCH`, `PUT`, `DELETE`) enforces a server-side guard requiring an authorized Hermes Desktop session and rejecting browser-originated requests (`Origin`, `Sec-Fetch-*`, `Cookie`) with HTTP 403.
+- **English defaults & caching:** Backend errors, labels, Web Dashboard UI, and Desktop UI all default to English (with Chinese following locale). Read routes use a **30-second profile-scoped TTL cache** (bypass with `?refresh=1`). Successful write routes invalidate the cache. Upstream failures fold into HTTP 200 `{"ok": false, "error": "...", "detail": "..."}`; error responses are never cached.
 
 ### Read Endpoints
 
@@ -144,7 +146,7 @@ Read routes use a **30-second TTL cache** (bypass with `?refresh=1`). All succes
 | `GET /file/{file_id}` | Download task attachment as Base64 JSON payload |
 | `GET /project/{project_id}` | Deprecated v1 alias of `/board/{project_id}` |
 
-### Write Endpoints
+### Write Endpoints (Authorized Hermes Desktop Only; HTTP 403 from Web Dashboard)
 
 | Route | Purpose |
 |---|---|
@@ -204,7 +206,9 @@ node --check desktop/plugin.js && node --check dashboard/dist/index.js
 
 ## Security Notes
 
-- No credentials, internal IP addresses, or personal data are stored in this repository. Agent tools read `KANBOARD_URL` and `KANBOARD_API_TOKEN` strictly through `hermes_sdk`'s profile-scoped `ctx.services.secrets` (never reading `.env` files directly).
+- No credentials, internal IP addresses, or personal data are stored in this repository. Agent tools read `KANBOARD_URL`, `KANBOARD_API_TOKEN`, and `KANBOARD_USER_ID` through `ctx.services.secrets`, and HTTP routes resolve them per request via `dashboard_backend` (`services.services.secrets`) with no `os.environ` fallback and per-profile cache isolation.
+- **Read-only Web surface vs Desktop writes:** The Web Dashboard (`dashboard/dist/index.js`) is read-only. All mutating HTTP endpoints are guarded server-side to require an authorized Hermes Desktop principal (native or hosted admission) and reject browser-originated requests (`Origin` / `Sec-Fetch-*` / `Cookie`) with HTTP 403, never trusting client-supplied custom headers.
+- **Redirect protection & isolated HTTP client:** JSON-RPC requests use a module-private `urllib.request` opener (never calling global `urllib.request.install_opener`) that refreshes automatically when proxy settings change and rejects all HTTP 3xx / off-origin redirects so HTTP Basic tokens cannot be forwarded to another host or port.
 - **Behavior & permissions disclosure:** Network requests are sent exclusively to the user-configured `KANBOARD_URL/jsonrpc.php` using HTTP Basic authentication (`jsonrpc:<KANBOARD_API_TOKEN>`). The plugin supports reading, creating, updating, and deleting projects, columns, swimlanes, categories, tasks, subtasks, comments, tags, links, and file attachments on the target Kanboard instance. No telemetry, no third-party hosts, no shell execution, and no background daemons.
 - **Disclaimer:** Unofficial community plugin for Kanboard and Hermes Agent. Not affiliated with or endorsed by the Kanboard project or Nous Research.
 - Both `KANBOARD_URL` and external task links enforce `http://` or `https://` schemes, and file uploads validate Base64 encoding with an 8 MB size cap.

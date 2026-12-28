@@ -1,8 +1,9 @@
 (function () {
   "use strict";
-  // Kanboard dashboard plugin — read-only board rendered as a Hermes tab.
+  // Kanboard dashboard plugin — strictly read-only board rendered as a Hermes Web tab.
   // Four internal views (no routes added): overview, projects, swimlane board,
   // task detail. Deep-linkable via the URL hash (#/board/3, #/task/38).
+  // Defaults to English; switches to Chinese only when an explicit zh locale is active.
   var SDK = window.__HERMES_PLUGIN_SDK__;
   if (!SDK || !window.__HERMES_PLUGINS__) return;
 
@@ -14,6 +15,195 @@
 
   // Kanboard colour ids -> theme variables (never raw colours; kb-c-* in style.css).
   var COLOR_IDS = ["grey", "blue", "green", "yellow", "orange", "red", "purple", "pink", "brown", "teal", "sky", "lime"];
+
+  // ── i18n (English default; Chinese only on explicit zh locale) ──────────────
+
+  var I18N = {
+    en: {
+      kicker: "Kanboard · Read-only",
+      title: "Kanboard",
+      subtitle: "Read-only Web Dashboard view (overview → projects → swimlane board → task detail). Use Hermes Desktop to create or edit tasks.",
+      refresh: "Refresh",
+      refreshing: "Refreshing…",
+      updatedAt: "Updated at ",
+      cachedTag: " · cached",
+      loadingBoard: "Loading Kanboard…",
+      loadingProject: "Loading project board…",
+      loadingTask: "Loading task details…",
+      failedProject: "Failed to load project board",
+      failedTask: "Failed to load task details",
+      unassigned: "Unassigned",
+      closed: "Closed",
+      overdue: "Overdue",
+      overdueCount: " overdue",
+      statProjects: "Projects",
+      statProjectsHint: "All Kanboard projects",
+      statOpen: "Open tasks",
+      statOpenHint: "Active tasks across projects",
+      statInProgress: "In progress",
+      statInProgressHint: "In progress columns",
+      statOverdue: "Overdue",
+      statOverdueSome: "Needs attention",
+      statOverdueNone: "None overdue",
+      myProjects: "My projects",
+      projectListLink: "Project list →",
+      noProjects: "No projects found in Kanboard",
+      myTasks: "My tasks",
+      assignedToMe: "Assigned to me",
+      allOpen: "All open",
+      itemsSuffix: " items",
+      boardLink: "Board →",
+      noMineTasks: "No open tasks assigned to you. Switch to \"All open\" to browse all tasks.",
+      noOpenTasks: "No open tasks",
+      projectListTitle: "Projects",
+      colId: "ID",
+      colProject: "Project",
+      colOpen: "Open",
+      colClosed: "Closed",
+      colOwner: "Owner",
+      swimlaneCorner: "Swimlane / Column",
+      crossSwimlaneTitle: "Open tasks across swimlanes",
+      cardsSuffix: " cards",
+      ownerPrefix: "Owner: ",
+      emptyBoard: "This project has no swimlanes or tasks yet",
+      taskDetailTitle: "Task details",
+      openInKanboard: "Open in Kanboard ↗",
+      fieldCreated: "Created",
+      fieldMoved: "Moved",
+      fieldStarted: "Started",
+      fieldDue: "Due date",
+      fieldEstimated: "Estimated",
+      fieldSpent: "Time spent",
+      fieldSubtasks: "Subtasks",
+      fieldComments: "Comments",
+      none: "None",
+      subtaskProgressLabel: "Subtask progress ",
+      subtaskDetailHint: " · Edit subtasks in Hermes Desktop or Kanboard",
+      descriptionTitle: "Description",
+      noDescription: "No description",
+      commentsTitle: "Comments",
+      noComments: "No comments yet",
+      notConnectedTitle: "Kanboard is not connected",
+      notConnectedFallback: "Unable to load Kanboard board data.",
+      envHint: "Configure Kanboard credentials in your Hermes profile secrets:",
+      envFooter: "Restart Hermes after updating secrets, then click Refresh.",
+      crumbOverview: "Overview",
+      crumbProjects: "Projects",
+      back: "← Back",
+      titleHours: "Spent / Estimated (hours)",
+      titleSubtasks: "Subtask progress",
+      titleAge: "Task age",
+      titleColAge: "Time in column",
+      titleComments: "Comments",
+      agePrefix: "Age ",
+      colAgePrefix: "Column ",
+      dayUnit: "d",
+      agoSuffix: " ago",
+      cardCountTitleSuffix: " cards"
+    },
+    zh: {
+      kicker: "Kanboard · 只读",
+      title: "Kanboard",
+      subtitle: "Web 控制台只读视图（概览 → 项目列表 → 泳道看板 → 任务详情）；如需新建或修改任务，请使用 Hermes 桌面端。",
+      refresh: "刷新",
+      refreshing: "刷新中…",
+      updatedAt: "更新于 ",
+      cachedTag: " · 缓存",
+      loadingBoard: "正在读取 Kanboard…",
+      loadingProject: "正在读取项目看板…",
+      loadingTask: "正在读取任务详情…",
+      failedProject: "项目看板读取失败",
+      failedTask: "任务读取失败",
+      unassigned: "未分配",
+      closed: "已关闭",
+      overdue: "逾期",
+      overdueCount: " 逾期",
+      statProjects: "项目",
+      statProjectsHint: "全部 Kanboard 项目",
+      statOpen: "开放任务",
+      statOpenHint: "未关闭的任务",
+      statInProgress: "进行中",
+      statInProgressHint: "「进行中」列",
+      statOverdue: "逾期",
+      statOverdueSome: "需要尽快处理",
+      statOverdueNone: "暂无逾期",
+      myProjects: "我的项目",
+      projectListLink: "项目列表页 →",
+      noProjects: "Kanboard 里还没有项目",
+      myTasks: "我的任务",
+      assignedToMe: "指派给我",
+      allOpen: "全部开放",
+      itemsSuffix: " 项",
+      boardLink: "看板 →",
+      noMineTasks: "没有指派给你的开放任务，点「全部开放」查看所有任务。",
+      noOpenTasks: "暂无开放任务",
+      projectListTitle: "项目列表",
+      colId: "ID",
+      colProject: "项目",
+      colOpen: "开放",
+      colClosed: "关闭",
+      colOwner: "负责人",
+      swimlaneCorner: "泳道 / 列",
+      crossSwimlaneTitle: "跨泳道任务数",
+      cardsSuffix: " 张",
+      ownerPrefix: "负责人 ",
+      emptyBoard: "这个项目还没有泳道或任务",
+      taskDetailTitle: "任务详情",
+      openInKanboard: "在 Kanboard 中打开 ↗",
+      fieldCreated: "创建",
+      fieldMoved: "移动",
+      fieldStarted: "开始",
+      fieldDue: "截止",
+      fieldEstimated: "估计耗时",
+      fieldSpent: "已花耗时",
+      fieldSubtasks: "子任务",
+      fieldComments: "评论",
+      none: "无",
+      subtaskProgressLabel: "子任务进度 ",
+      subtaskDetailHint: " · 请在 Hermes 桌面端或 Kanboard 中编辑明细",
+      descriptionTitle: "描述",
+      noDescription: "暂无描述",
+      commentsTitle: "评论",
+      noComments: "暂无评论",
+      notConnectedTitle: "Kanboard 未连接",
+      notConnectedFallback: "无法读取 Kanboard 看板数据。",
+      envHint: "请在当前 Hermes Profile 的凭据配置中设置：",
+      envFooter: "配置完成后重启 Hermes，再点击右上角「刷新」。",
+      crumbOverview: "概览",
+      crumbProjects: "项目列表",
+      back: "← 返回",
+      titleHours: "已花/估计（小时）",
+      titleSubtasks: "子任务进度",
+      titleAge: "存在天数",
+      titleColAge: "在此栏天数",
+      titleComments: "评论数",
+      agePrefix: "存在 ",
+      colAgePrefix: "此栏 ",
+      dayUnit: "天",
+      agoSuffix: "前",
+      cardCountTitleSuffix: " 张"
+    }
+  };
+
+  function detectLocale() {
+    try {
+      var raw = "";
+      if (SDK && typeof SDK.locale === "string" && SDK.locale) raw = SDK.locale;
+      else if (typeof document !== "undefined" && document.documentElement && document.documentElement.lang) {
+        raw = document.documentElement.lang;
+      }
+      if (raw && /^zh\b/i.test(String(raw).trim())) return "zh";
+    } catch (e) { /* ignore */ }
+    return "en";
+  }
+
+  function makeT() {
+    var lang = detectLocale();
+    var dict = I18N[lang] || I18N.en;
+    return function (key) {
+      return dict[key] !== undefined ? dict[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+    };
+  }
 
   function pad(n) { return n < 10 ? "0" + n : String(n); }
 
@@ -35,8 +225,8 @@
     return PRIORITY[p] || "P" + p;
   }
 
-  function daysLabel(n) {
-    return n === null || n === undefined ? "" : n + "天";
+  function daysLabel(n, t) {
+    return n === null || n === undefined ? "" : n + t("dayUnit");
   }
 
   function hoursLabel(estimated, spent) {
@@ -58,6 +248,10 @@
 
   function colorClass(colorId) {
     return COLOR_IDS.indexOf(colorId) >= 0 ? " kb-c-" + colorId : " kb-c-none";
+  }
+
+  function isUnassigned(name) {
+    return !name || name === "Unassigned" || name === "未分配";
   }
 
   // ── tiny data cache (mirrors the backend's 30 s TTL) ────────────────────────
@@ -126,6 +320,7 @@
   function ColumnBar(props) {
     var columns = props.columns || [];
     var total = props.total || 0;
+    var t = props.t;
     if (!columns.length) return null;
     return h("div", { className: "kb-bar-wrap" },
       h("div", { className: "kb-bar" + (total > 0 ? "" : " kb-bar-empty") },
@@ -135,7 +330,7 @@
             key: (c.id || "x") + "-" + i,
             className: "kb-seg kb-seg-" + (i % 6),
             style: { width: pct + "%" },
-            title: c.title + "：" + c.count + " 张"
+            title: c.title + ": " + c.count + t("cardCountTitleSuffix")
           });
         })
       )
@@ -156,39 +351,41 @@
   }
 
   function TaskMeta(props) {
-    var t = props.task;
-    var prog = subtaskProgress(t);
-    var hours = hoursLabel(t.time_estimated, t.time_spent);
+    var task = props.task;
+    var t = props.t;
+    var prog = subtaskProgress(task);
+    var hours = hoursLabel(task.time_estimated, task.time_spent);
     var bits = [];
-    if (t.category_name) bits.push(h("span", { key: "cat", className: "kb-tag" }, t.category_name));
-    bits.push(h("span", { key: "owner", className: "kb-meta-owner" }, t.owner_name || "未分配"));
-    bits.push(h("span", { key: "prio", className: "kb-prio" }, prioLabel(t)));
-    if (hours) bits.push(h("span", { key: "hours", title: "已花/估计（小时）" }, "⏱ " + hours));
-    if (prog) bits.push(h("span", { key: "sub", title: "子任务进度" }, "☑ " + prog.done + "/" + prog.total + " (" + prog.pct + "%)"));
-    if (t.age_days !== null && t.age_days !== undefined) bits.push(h("span", { key: "age", title: "存在天数" }, "存在 " + daysLabel(t.age_days)));
-    if (t.column_age_days !== null && t.column_age_days !== undefined) bits.push(h("span", { key: "colage", title: "在此栏天数" }, "此栏 " + daysLabel(t.column_age_days)));
-    if (t.nb_comments) bits.push(h("span", { key: "comments", title: "评论数" }, "💬 " + t.nb_comments));
+    if (task.category_name) bits.push(h("span", { key: "cat", className: "kb-tag" }, task.category_name));
+    bits.push(h("span", { key: "owner", className: "kb-meta-owner" }, isUnassigned(task.owner_name) ? t("unassigned") : task.owner_name));
+    bits.push(h("span", { key: "prio", className: "kb-prio" }, prioLabel(task)));
+    if (hours) bits.push(h("span", { key: "hours", title: t("titleHours") }, "⏱ " + hours));
+    if (prog) bits.push(h("span", { key: "sub", title: t("titleSubtasks") }, "☑ " + prog.done + "/" + prog.total + " (" + prog.pct + "%)"));
+    if (task.age_days !== null && task.age_days !== undefined) bits.push(h("span", { key: "age", title: t("titleAge") }, t("agePrefix") + daysLabel(task.age_days, t)));
+    if (task.column_age_days !== null && task.column_age_days !== undefined) bits.push(h("span", { key: "colage", title: t("titleColAge") }, t("colAgePrefix") + daysLabel(task.column_age_days, t)));
+    if (task.nb_comments) bits.push(h("span", { key: "comments", title: t("titleComments") }, "💬 " + task.nb_comments));
     return h("div", { className: "kb-task-meta" }, bits);
   }
 
   function TaskRow(props) {
-    var t = props.task;
-    var path = [t.project_name || props.projectName, t.swimlane_name, t.column_name].filter(Boolean);
+    var task = props.task;
+    var t = props.t;
+    var path = [task.project_name || props.projectName, task.swimlane_name, task.column_name].filter(Boolean);
     return h("button", {
       type: "button",
-      className: "kb-task kb-task-btn" + (t.is_overdue ? " kb-task-overdue" : ""),
-      onClick: function () { props.onOpen(t); }
+      className: "kb-task kb-task-btn" + (task.is_overdue ? " kb-task-overdue" : ""),
+      onClick: function () { props.onOpen(task); }
     },
-      h("span", { className: "kb-task-dot" + colorClass(t.color_id) }),
+      h("span", { className: "kb-task-dot" + colorClass(task.color_id) }),
       h("div", { className: "kb-task-main" },
         h("div", { className: "kb-task-head" },
-          h("span", { className: "kb-task-id" }, "#" + t.id),
-          h("span", { className: "kb-task-title" }, t.title),
-          t.is_active === false ? h("span", { className: "kb-badge kb-badge-closed" }, "已关闭") : null,
-          t.is_overdue ? h("span", { className: "kb-badge kb-badge-overdue" }, "逾期") : null
+          h("span", { className: "kb-task-id" }, "#" + task.id),
+          h("span", { className: "kb-task-title" }, task.title),
+          task.is_active === false ? h("span", { className: "kb-badge kb-badge-closed" }, t("closed")) : null,
+          task.is_overdue ? h("span", { className: "kb-badge kb-badge-overdue" }, t("overdue")) : null
         ),
         path.length ? h("div", { className: "kb-task-path" }, path.join(" > ")) : null,
-        h(TaskMeta, { task: t })
+        h(TaskMeta, { task: task, t: t })
       )
     );
   }
@@ -197,6 +394,7 @@
 
   function ProjectRow(props) {
     var p = props.project;
+    var t = props.t;
     return h("button", {
       type: "button",
       className: "kb-proj",
@@ -206,13 +404,13 @@
         h("span", { className: "kb-proj-id" }, "#" + p.id),
         h("span", { className: "kb-proj-name" }, p.name),
         p.overdue_count > 0
-          ? h("span", { className: "kb-badge kb-badge-overdue" }, p.overdue_count + " 逾期")
+          ? h("span", { className: "kb-badge kb-badge-overdue" }, p.overdue_count + t("overdueCount"))
           : null,
-        h("span", { className: "kb-proj-owner" }, p.owner_name || "未分配"),
+        h("span", { className: "kb-proj-owner" }, isUnassigned(p.owner_name) ? t("unassigned") : p.owner_name),
         h("span", { className: "kb-proj-go" }, "▸")
       ),
       h(ColumnCounters, { columns: p.columns }),
-      h(ColumnBar, { columns: p.columns, total: p.task_count || 0 })
+      h(ColumnBar, { columns: p.columns, total: p.task_count || 0, t: t })
     );
   }
 
@@ -243,44 +441,44 @@
 
     return h(React.Fragment, null,
       h("div", { className: "kb-stats" },
-        h(StatCard, { label: "项目", value: summary.projects || 0, hint: "全部 Kanboard 项目" }),
-        h(StatCard, { label: "开放任务", value: summary.open_tasks || 0, hint: "未关闭的任务" }),
-        h(StatCard, { label: "进行中", value: summary.in_progress || 0, hint: "「进行中」列" }),
+        h(StatCard, { label: t("statProjects"), value: summary.projects || 0, hint: t("statProjectsHint") }),
+        h(StatCard, { label: t("statOpen"), value: summary.open_tasks || 0, hint: t("statOpenHint") }),
+        h(StatCard, { label: t("statInProgress"), value: summary.in_progress || 0, hint: t("statInProgressHint") }),
         h(StatCard, {
-          label: "逾期", value: summary.overdue || 0,
-          hint: (summary.overdue || 0) > 0 ? "需要尽快处理" : "暂无逾期",
+          label: t("statOverdue"), value: summary.overdue || 0,
+          hint: (summary.overdue || 0) > 0 ? t("statOverdueSome") : t("statOverdueNone"),
           danger: (summary.overdue || 0) > 0
         })
       ),
 
       h("div", { className: "kb-section" },
         h("div", { className: "kb-section-head" },
-          h("h2", { className: "kb-section-title" }, "我的项目（" + projects.length + "）"),
+          h("h2", { className: "kb-section-title" }, t("myProjects") + " (" + projects.length + ")"),
           h("button", { type: "button", className: "kb-link", onClick: function () { props.onOpenProjects(); } },
-            "项目列表页 →")
+            t("projectListLink"))
         ),
         projects.length
           ? h("div", { className: "kb-list-col" }, projects.map(function (p) {
-              return h(ProjectRow, { key: p.id, project: p, onOpenBoard: props.onOpenBoard });
+              return h(ProjectRow, { key: p.id, project: p, t: t, onOpenBoard: props.onOpenBoard });
             }))
-          : h("div", { className: "kb-list-empty" }, "Kanboard 里还没有项目")
+          : h("div", { className: "kb-list-empty" }, t("noProjects"))
       ),
 
       h("div", { className: "kb-section" },
         h("div", { className: "kb-section-head" },
           h("h2", { className: "kb-section-title" },
-            "我的任务" + (me ? "（" + me.name + "）" : "")),
+            t("myTasks") + (me ? " (" + me.name + ")" : "")),
           h("div", { className: "kb-segctl" },
             h("button", {
               type: "button",
               className: "kb-segctl-btn" + (scope === "mine" ? " kb-segctl-on" : ""),
               onClick: function () { setScope("mine"); }
-            }, "指派给我 " + mineCount),
+            }, t("assignedToMe") + " " + mineCount),
             h("button", {
               type: "button",
               className: "kb-segctl-btn" + (scope === "all" ? " kb-segctl-on" : ""),
               onClick: function () { setScope("all"); }
-            }, "全部开放 " + tasks.length)
+            }, t("allOpen") + " " + tasks.length)
           )
         ),
         groups.length
@@ -288,17 +486,17 @@
               return h("div", { key: g.id, className: "kb-group" },
                 h("div", { className: "kb-group-head" },
                   h("span", { className: "kb-group-name" }, g.name),
-                  h("span", { className: "kb-group-count" }, g.rows.length + " 项"),
+                  h("span", { className: "kb-group-count" }, g.rows.length + t("itemsSuffix")),
                   h("button", { type: "button", className: "kb-link", onClick: function () { props.onOpenBoard({ id: g.id, name: g.name }); } },
-                    "看板 →")
+                    t("boardLink"))
                 ),
                 g.rows.map(function (row) {
-                  return h(TaskRow, { key: row.id, task: row, projectName: g.name, onOpen: props.onOpenTask });
+                  return h(TaskRow, { key: row.id, task: row, projectName: g.name, t: t, onOpen: props.onOpenTask });
                 })
               );
             })
           : h("div", { className: "kb-list-empty" },
-              scope === "mine" ? "没有指派给你的开放任务，点「全部开放」看所有任务。" : "暂无开放任务")
+              scope === "mine" ? t("noMineTasks") : t("noOpenTasks"))
       )
     );
   }
@@ -307,17 +505,18 @@
 
   function ProjectsView(props) {
     var projects = props.projects || [];
+    var t = props.t;
     return h("div", { className: "kb-section" },
       h("div", { className: "kb-section-head" },
-        h("h2", { className: "kb-board-title" }, "项目列表（" + projects.length + "）")
+        h("h2", { className: "kb-board-title" }, t("projectListTitle") + " (" + projects.length + ")")
       ),
       h("div", { className: "kb-table" },
         h("div", { className: "kb-table-head" },
-          h("span", { className: "kb-th kb-th-id" }, "ID"),
-          h("span", { className: "kb-th" }, "项目"),
-          h("span", { className: "kb-th kb-th-num" }, "开放"),
-          h("span", { className: "kb-th kb-th-num" }, "关闭"),
-          h("span", { className: "kb-th kb-th-owner" }, "负责人"),
+          h("span", { className: "kb-th kb-th-id" }, t("colId")),
+          h("span", { className: "kb-th" }, t("colProject")),
+          h("span", { className: "kb-th kb-th-num" }, t("colOpen")),
+          h("span", { className: "kb-th kb-th-num" }, t("colClosed")),
+          h("span", { className: "kb-th kb-th-owner" }, t("colOwner")),
           h("span", { className: "kb-th kb-th-go" }, "")
         ),
         projects.length
@@ -330,11 +529,11 @@
                 h("span", { className: "kb-td kb-td-name" }, p.name),
                 h("span", { className: "kb-td kb-td-num" }, String(p.task_count || 0)),
                 h("span", { className: "kb-td kb-td-num" }, String(p.closed_count || 0)),
-                h("span", { className: "kb-td kb-td-owner" }, p.owner_name || "未分配"),
+                h("span", { className: "kb-td kb-td-owner" }, isUnassigned(p.owner_name) ? t("unassigned") : p.owner_name),
                 h("span", { className: "kb-td kb-td-go" }, "▸")
               );
             })
-          : h("div", { className: "kb-list-empty" }, "Kanboard 里还没有项目")
+          : h("div", { className: "kb-list-empty" }, t("noProjects"))
       )
     );
   }
@@ -343,6 +542,7 @@
 
   function BoardCard(props) {
     var card = props.card;
+    var t = props.t;
     var prog = subtaskProgress(card);
     var hours = hoursLabel(card.time_estimated, card.time_spent);
     return h("button", {
@@ -353,29 +553,30 @@
       h("div", { className: "kb-card-top" },
         h("span", { className: "kb-card-id" }, "#" + card.id),
         h("span", { className: "kb-card-prio" }, prioLabel(card)),
-        card.is_active === false ? h("span", { className: "kb-badge kb-badge-closed" }, "已关闭") : null,
-        card.is_overdue ? h("span", { className: "kb-badge kb-badge-overdue" }, "逾期") : null
+        card.is_active === false ? h("span", { className: "kb-badge kb-badge-closed" }, t("closed")) : null,
+        card.is_overdue ? h("span", { className: "kb-badge kb-badge-overdue" }, t("overdue")) : null
       ),
       h("div", { className: "kb-card-title" }, card.title),
       h("div", { className: "kb-card-tags" },
         card.category_name ? h("span", { className: "kb-tag" }, card.category_name) : null,
-        card.owner_name && card.owner_name !== "未分配"
+        !isUnassigned(card.owner_name)
           ? h("span", { className: "kb-card-owner" }, card.owner_name) : null
       ),
       h("div", { className: "kb-card-meta" },
         card.age_days !== null && card.age_days !== undefined
-          ? h("span", { title: "存在天数" }, daysLabel(card.age_days)) : null,
+          ? h("span", { title: t("titleAge") }, daysLabel(card.age_days, t)) : null,
         card.column_age_days !== null && card.column_age_days !== undefined
-          ? h("span", { title: "在此栏天数" }, "⇥ " + daysLabel(card.column_age_days)) : null,
-        prog ? h("span", { title: "子任务进度" }, "☑ " + prog.done + "/" + prog.total) : null,
-        hours ? h("span", { title: "已花/估计（小时）" }, "⏱ " + hours) : null,
-        card.nb_comments ? h("span", { title: "评论数" }, "💬 " + card.nb_comments) : null
+          ? h("span", { title: t("titleColAge") }, "⇥ " + daysLabel(card.column_age_days, t)) : null,
+        prog ? h("span", { title: t("titleSubtasks") }, "☑ " + prog.done + "/" + prog.total) : null,
+        hours ? h("span", { title: t("titleHours") }, "⏱ " + hours) : null,
+        card.nb_comments ? h("span", { title: t("titleComments") }, "💬 " + card.nb_comments) : null
       )
     );
   }
 
   function BoardView(props) {
     var board = props.board;
+    var t = props.t;
     // Empty swimlanes (usually the default one) start folded so the real lanes
     // are visible without scrolling — they stay one click away.
     var collapsedState = useState(function () {
@@ -416,12 +617,12 @@
 
     var gridStyle = { gridTemplateColumns: "168px repeat(" + Math.max(columnTitles.length, 1) + ", minmax(184px, 1fr))" };
     var cells = [];
-    cells.push(h("div", { key: "corner", className: "kb-bg-corner" }, "泳道 / 列"));
+    cells.push(h("div", { key: "corner", className: "kb-bg-corner" }, t("swimlaneCorner")));
     columnTitles.forEach(function (col) {
       var across = acrossMap[col.id];
       cells.push(h("div", { key: "head-" + col.id, className: "kb-bg-colhead" },
         h("span", { className: "kb-bg-colname" }, col.title),
-        h("span", { className: "kb-bg-count", title: "跨泳道任务数" }, String(across === undefined ? 0 : across))
+        h("span", { className: "kb-bg-count", title: t("crossSwimlaneTitle") }, String(across === undefined ? 0 : across))
       ));
     });
 
@@ -434,7 +635,7 @@
           onClick: function () { toggle(lane.id); }
         },
           h("span", { className: "kb-bg-lanename" }, "▸ " + lane.name),
-          h("span", { className: "kb-bg-lanecount" }, (lane.task_count || 0) + " 张")
+          h("span", { className: "kb-bg-lanecount" }, (lane.task_count || 0) + t("cardsSuffix"))
         ));
         return;
       }
@@ -443,7 +644,7 @@
         onClick: function () { toggle(lane.id); }
       },
         h("span", { className: "kb-bg-lanename" }, "▾ " + lane.name),
-        h("span", { className: "kb-bg-lanecount" }, (lane.task_count || 0) + " 张")
+        h("span", { className: "kb-bg-lanecount" }, (lane.task_count || 0) + t("cardsSuffix"))
       ));
       columnTitles.forEach(function (colMeta) {
         var col = null;
@@ -452,7 +653,7 @@
         cells.push(h("div", { key: "cell-" + lane.id + "-" + colMeta.id, className: "kb-bg-cell" },
           list.length
             ? list.map(function (card) {
-                return h(BoardCard, { key: card.id, card: card, onOpen: props.onOpenTask });
+                return h(BoardCard, { key: card.id, card: card, t: t, onOpen: props.onOpenTask });
               })
             : null
         ));
@@ -462,14 +663,14 @@
     return h("div", { className: "kb-section" },
       h("div", { className: "kb-section-head" },
         h("h2", { className: "kb-board-title" }, "#" + board.id + " " + board.name),
-        h("span", { className: "kb-board-owner" }, "负责人 " + (board.owner_name || "未分配")),
+        h("span", { className: "kb-board-owner" }, t("ownerPrefix") + (isUnassigned(board.owner_name) ? t("unassigned") : board.owner_name)),
         h("span", { className: "kb-board-total" },
-          lanes.reduce(function (n, lane) { return n + (lane.task_count || 0); }, 0) + " 张卡片")
+          lanes.reduce(function (n, lane) { return n + (lane.task_count || 0); }, 0) + t("cardsSuffix"))
       ),
       board.description ? h("p", { className: "kb-board-desc" }, board.description) : null,
       lanes.length
         ? h("div", { className: "kb-bg", style: gridStyle }, cells)
-        : h("div", { className: "kb-list-empty" }, "这个项目还没有泳道或任务")
+        : h("div", { className: "kb-list-empty" }, t("emptyBoard"))
     );
   }
 
@@ -484,12 +685,13 @@
 
   function TaskView(props) {
     var task = props.task;
+    var t = props.t;
     if (task.ok === false) {
       return h("div", { className: "kb-section" },
         h("div", { className: "kb-section-head" },
-          h("h2", { className: "kb-board-title" }, "任务详情")
+          h("h2", { className: "kb-board-title" }, t("taskDetailTitle"))
         ),
-        h("div", { className: "kb-detail-error" }, task.error || "任务读取失败")
+        h("div", { className: "kb-detail-error" }, task.error || t("failedTask"))
       );
     }
     var prog = subtaskProgress(task);
@@ -508,26 +710,26 @@
         h("span", { className: "kb-task-dot" + colorClass(task.color_id) }),
         h("span", { className: "kb-prio" }, prioLabel(task)),
         task.category_name ? h("span", { className: "kb-tag" }, task.category_name) : null,
-        task.is_active === false ? h("span", { className: "kb-badge kb-badge-closed" }, "已关闭") : null,
-        task.is_overdue ? h("span", { className: "kb-badge kb-badge-overdue" }, "逾期") : null,
-        task.owner_name ? h("span", { className: "kb-meta-owner" }, "负责人 " + task.owner_name) : null,
+        task.is_active === false ? h("span", { className: "kb-badge kb-badge-closed" }, t("closed")) : null,
+        task.is_overdue ? h("span", { className: "kb-badge kb-badge-overdue" }, t("overdue")) : null,
+        task.owner_name ? h("span", { className: "kb-meta-owner" }, t("ownerPrefix") + (isUnassigned(task.owner_name) ? t("unassigned") : task.owner_name)) : null,
         h("a", {
           className: "kb-extlink",
           href: task.url,
           target: "_blank",
           rel: "noopener noreferrer"
-        }, "在 Kanboard 中打开 ↗")
+        }, t("openInKanboard"))
       ),
 
       h("div", { className: "kb-fields" },
-        h(Field, { label: "创建", value: fmtDate(task.date_creation) ? fmtDate(task.date_creation) + "（" + daysLabel(task.age_days) + "前）" : "—" }),
-        h(Field, { label: "移动", value: fmtDate(task.date_moved) ? fmtDate(task.date_moved) + "（" + daysLabel(task.column_age_days) + "前）" : "—" }),
-        h(Field, { label: "开始", value: fmtDate(task.date_started) || "—" }),
-        h(Field, { label: "截止", value: fmtDate(task.date_due) || "—" }),
-        h(Field, { label: "估计耗时", value: task.time_estimated === null || task.time_estimated === undefined ? "—" : task.time_estimated + "h" }),
-        h(Field, { label: "已花耗时", value: task.time_spent === null || task.time_spent === undefined ? "—" : task.time_spent + "h" }),
-        h(Field, { label: "子任务", value: task.nb_subtasks ? task.nb_completed_subtasks + " / " + task.nb_subtasks + "（" + Math.round((task.nb_completed_subtasks / task.nb_subtasks) * 100) + "%）" : "无" }),
-        h(Field, { label: "评论", value: String(comments.length) })
+        h(Field, { label: t("fieldCreated"), value: fmtDate(task.date_creation) ? fmtDate(task.date_creation) + " (" + daysLabel(task.age_days, t) + t("agoSuffix") + ")" : "—" }),
+        h(Field, { label: t("fieldMoved"), value: fmtDate(task.date_moved) ? fmtDate(task.date_moved) + " (" + daysLabel(task.column_age_days, t) + t("agoSuffix") + ")" : "—" }),
+        h(Field, { label: t("fieldStarted"), value: fmtDate(task.date_started) || "—" }),
+        h(Field, { label: t("fieldDue"), value: fmtDate(task.date_due) || "—" }),
+        h(Field, { label: t("fieldEstimated"), value: task.time_estimated === null || task.time_estimated === undefined ? "—" : task.time_estimated + "h" }),
+        h(Field, { label: t("fieldSpent"), value: task.time_spent === null || task.time_spent === undefined ? "—" : task.time_spent + "h" }),
+        h(Field, { label: t("fieldSubtasks"), value: task.nb_subtasks ? task.nb_completed_subtasks + " / " + task.nb_subtasks + " (" + Math.round((task.nb_completed_subtasks / task.nb_subtasks) * 100) + "%)" : t("none") }),
+        h(Field, { label: t("fieldComments"), value: String(comments.length) })
       ),
 
       prog
@@ -535,30 +737,30 @@
             h("div", { className: "kb-prog-bar" },
               h("div", { className: "kb-prog-fill", style: { width: prog.pct + "%" } })),
             h("div", { className: "kb-prog-label" },
-              "子任务进度 " + prog.pct + "%（" + prog.done + "/" + prog.total + "）· 明细需在 Kanboard 里查看")
+              t("subtaskProgressLabel") + prog.pct + "% (" + prog.done + "/" + prog.total + ")" + t("subtaskDetailHint"))
           )
         : null,
 
       h("div", { className: "kb-block" },
-        h("h3", { className: "kb-block-title" }, "描述"),
+        h("h3", { className: "kb-block-title" }, t("descriptionTitle")),
         task.description
           ? h("div", { className: "kb-desc" }, task.description)
-          : h("div", { className: "kb-block-empty" }, "暂无描述")
+          : h("div", { className: "kb-block-empty" }, t("noDescription"))
       ),
 
       h("div", { className: "kb-block" },
-        h("h3", { className: "kb-block-title" }, "评论（" + comments.length + "）"),
+        h("h3", { className: "kb-block-title" }, t("commentsTitle") + " (" + comments.length + ")"),
         comments.length
           ? comments.map(function (c) {
               return h("div", { key: c.id, className: "kb-comment" },
                 h("div", { className: "kb-comment-head" },
-                  h("span", { className: "kb-comment-author" }, c.user_name || "未分配"),
+                  h("span", { className: "kb-comment-author" }, isUnassigned(c.user_name) ? t("unassigned") : c.user_name),
                   h("span", { className: "kb-comment-date" }, fmtDate(c.date_creation))
                 ),
                 h("div", { className: "kb-comment-text" }, c.text)
               );
             })
-          : h("div", { className: "kb-block-empty" }, "暂无评论")
+          : h("div", { className: "kb-block-empty" }, t("noComments"))
       )
     );
   }
@@ -567,16 +769,16 @@
 
   function EmptyState(props) {
     var data = props.data || {};
+    var t = props.t;
     return h(C.Card, { className: "kb-empty" },
       h(C.CardContent, { className: "kb-empty-body" },
-        h("h3", { className: "kb-empty-title" }, "Kanboard 未连接"),
+        h("h3", { className: "kb-empty-title" }, t("notConnectedTitle")),
         h("p", { className: "kb-empty-msg" },
-          data.error || props.err || "无法读取 Kanboard 看板数据。"),
-        h("p", { className: "kb-empty-hint" }, "请检查 Hermes 进程的环境变量："),
+          data.error || props.err || t("notConnectedFallback")),
+        h("p", { className: "kb-empty-hint" }, t("envHint")),
         h("pre", { className: "kb-code" },
-          "KANBOARD_URL=http://your-kanboard:8080\nKANBOARD_API_TOKEN=your-api-token"),
-        h("p", { className: "kb-empty-hint" },
-          "配置后重启 Hermes，再点击右上角「刷新」。")
+          "KANBOARD_URL=https://your-kanboard.example.com\nKANBOARD_API_TOKEN=your-api-token"),
+        h("p", { className: "kb-empty-hint" }, t("envFooter"))
       )
     );
   }
@@ -584,6 +786,7 @@
   // ── shell ───────────────────────────────────────────────────────────────────
 
   function Page() {
+    var t = makeT();
     var initial = parseHash() || { view: "overview" };
     var routeState = useState(initial);
     var route = routeState[0], setRoute = routeState[1];
@@ -666,12 +869,12 @@
       parts.push(h("button", {
         key: "ov", type: "button", className: "kb-crumb" + (route.view === "overview" ? " kb-crumb-cur" : ""),
         onClick: function () { if (route.view !== "overview") go({ view: "overview" }); }
-      }, "概览"));
+      }, t("crumbOverview")));
       parts.push(h("span", { key: "s1", className: "kb-crumb-sep" }, "›"));
       parts.push(h("button", {
         key: "pr", type: "button", className: "kb-crumb" + (route.view === "projects" ? " kb-crumb-cur" : ""),
         onClick: function () { if (route.view !== "projects") go({ view: "projects" }); }
-      }, "项目列表"));
+      }, t("crumbProjects")));
       if (route.view === "board" || route.view === "task") {
         parts.push(h("span", { key: "s2", className: "kb-crumb-sep" }, "›"));
         var boardName = board && board.id === route.projectId ? board.name : (task && task.project_name) || "";
@@ -691,47 +894,46 @@
       }
       return h("div", { className: "kb-crumbs" },
         route.view !== "overview"
-          ? h("button", { type: "button", className: "kb-back", onClick: back }, "← 返回")
+          ? h("button", { type: "button", className: "kb-back", onClick: back }, t("back"))
           : null,
         parts
       );
     }
 
     if (loading && !data) {
-      return h("div", { className: "kb-page" }, h("div", { className: "kb-loading" }, "正在读取 Kanboard…"));
+      return h("div", { className: "kb-page" }, h("div", { className: "kb-loading" }, t("loadingBoard")));
     }
 
     var unreachable = !!err || (data && data.ok === false);
-    var summary = (data && data.summary) || {};
     var projects = (data && data.projects) || [];
 
     var body;
     if (unreachable) {
-      body = h(EmptyState, { data: data, err: err });
+      body = h(EmptyState, { data: data, err: err, t: t });
     } else if (route.view === "projects") {
-      body = h(ProjectsView, { projects: projects, onOpenBoard: openBoard, onBack: back });
+      body = h(ProjectsView, { projects: projects, t: t, onOpenBoard: openBoard, onBack: back });
     } else if (route.view === "board") {
       if (boardErr) {
         body = h("div", { className: "kb-detail-error" }, boardErr);
       } else if (boardLoading || !board) {
-        body = h("div", { className: "kb-loading" }, "正在读取项目看板…");
+        body = h("div", { className: "kb-loading" }, t("loadingProject"));
       } else if (board.ok === false) {
-        body = h("div", { className: "kb-detail-error" }, board.error || "项目看板读取失败");
+        body = h("div", { className: "kb-detail-error" }, board.error || t("failedProject"));
       } else {
-        body = h(BoardView, { board: board, onOpenTask: openTask, onBack: back });
+        body = h(BoardView, { board: board, t: t, onOpenTask: openTask, onBack: back });
       }
     } else if (route.view === "task") {
       if (taskErr) {
         body = h("div", { className: "kb-detail-error" }, taskErr);
       } else if (taskLoading || !task) {
-        body = h("div", { className: "kb-loading" }, "正在读取任务详情…");
+        body = h("div", { className: "kb-loading" }, t("loadingTask"));
       } else {
-        body = h(TaskView, { task: task, onBack: back });
+        body = h(TaskView, { task: task, t: t, onBack: back });
       }
     } else {
       body = h(OverviewView, {
         data: data,
-        t: {},
+        t: t,
         onOpenBoard: openBoard,
         onOpenTask: openTask,
         onOpenProjects: function () { go({ view: "projects" }); }
@@ -739,21 +941,20 @@
     }
 
     var stamp = data && data.fetched_at
-      ? "更新于 " + fmtTime(data.fetched_at) + (data.cached ? " · 缓存" : "")
+      ? t("updatedAt") + fmtTime(data.fetched_at) + (data.cached ? t("cachedTag") : "")
       : "";
 
     return h("div", { className: "kb-page" },
       h("div", { className: "kb-head" },
         h("div", null,
-          h("div", { className: "kb-kicker" }, "Kanboard · 只读"),
-          h("h1", { className: "kb-title" }, "Kanboard"),
-          h("p", { className: "kb-sub" },
-            "直连 Kanboard JSON-RPC：概览 → 项目列表 → 泳道看板 → 任务详情，只读不改动任何数据。")
+          h("div", { className: "kb-kicker" }, t("kicker")),
+          h("h1", { className: "kb-title" }, t("title")),
+          h("p", { className: "kb-sub" }, t("subtitle"))
         ),
         h("div", { className: "kb-actions" },
           stamp ? h("span", { className: "kb-stamp" }, stamp) : null,
           h(C.Button, { onClick: function () { loadBoard(true); }, disabled: refreshing },
-            refreshing ? "刷新中…" : "刷新")
+            refreshing ? t("refreshing") : t("refresh"))
         )
       ),
       unreachable ? null : breadcrumb(),

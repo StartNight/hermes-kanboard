@@ -492,12 +492,16 @@ def now():
 
 
 @pytest.fixture()
-def client(api):
-    from fastapi import FastAPI
+def client(api, dashboard_services):
     from fastapi.testclient import TestClient
+    from conftest import make_test_app
 
-    app = FastAPI()
-    app.include_router(api.router, prefix=PREFIX)
+    app = make_test_app(
+        api,
+        dashboard_services,
+        prefix=PREFIX,
+        desktop_principal={"purpose": "native-http", "profile_id": "default"},
+    )
     return TestClient(app)
 
 
@@ -532,15 +536,15 @@ def test_health_unreachable_is_200_ok_false(client, upstream):
     assert body["error"]
 
 
-def test_health_missing_config_is_200_ok_false(client, monkeypatch):
-    monkeypatch.delenv("KANBOARD_URL", raising=False)
-    monkeypatch.delenv("KANBOARD_API_TOKEN", raising=False)
+def test_health_missing_config_is_200_ok_false(client, dashboard_services):
+    dashboard_services.active.clear()
     resp = client.get(PREFIX + "/health")
     assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is False
     assert "KANBOARD_URL" in body["error"]
     assert "KANBOARD_API_TOKEN" in body["error"]
+    assert "not configured" in body["error"].lower()
     assert body["missing_env"] == ["KANBOARD_URL", "KANBOARD_API_TOKEN"]
 
 
@@ -594,23 +598,23 @@ def test_overview_project_rows_have_five_column_counters(client, upstream):
 
     p3 = rows[3]
     assert p3["owner_name"] == "Alice"
-    # project 3 has no 关闭 column: a synthetic bucket collects closed cards 41/59
+    # project 3 has no closed column: a synthetic English "Closed" bucket collects closed cards 41/59
     assert [(c["title"], c["count"]) for c in p3["columns"]] == [
         ("待办", 0),
         ("预备", 0),
         ("进行中", 2),
         ("完成", 2),
-        ("关闭", 2),
+        ("Closed", 2),
     ]
     assert p3["columns"][4]["id"] is None
     assert p3["task_count"] == 4
     assert p3["closed_count"] == 2
 
     p99 = rows[99]
-    assert p99["owner_name"] == "未分配"
+    assert p99["owner_name"] == "Unassigned"
     assert p99["task_count"] == 0
-    # an empty board still yields the five canonical counters
-    assert [c["title"] for c in p99["columns"]] == ["待办", "预备", "进行中", "完成", "关闭"]
+    # an empty board falls back to the default English Kanboard columns
+    assert [c["title"] for c in p99["columns"]] == ["Backlog", "Ready", "Work in progress", "Done", "Closed"]
 
 
 def test_overview_task_rows_carry_path_and_progress(client, upstream):
@@ -635,7 +639,7 @@ def test_overview_task_rows_carry_path_and_progress(client, upstream):
 
     t38 = rows[38]
     assert t38["project_name"] == "示例项目 B"
-    assert t38["owner_name"] == "未分配"
+    assert t38["owner_name"] == "Unassigned"
     assert t38["is_mine"] is False
     assert t38["age_days"] == 12
 
@@ -666,8 +670,8 @@ def test_overview_users_block(client, upstream):
     assert users[1]["open_tasks"] == 2  # cards 68 and 75
 
 
-def test_overview_me_can_be_overridden(api, client, upstream, monkeypatch):
-    monkeypatch.setenv("KANBOARD_USER_ID", "42")
+def test_overview_me_can_be_overridden(api, client, upstream, dashboard_services):
+    dashboard_services.active["KANBOARD_USER_ID"] = "42"
     body = client.get(PREFIX + "/board").json()
     # unknown id falls back to the first user instead of returning nobody
     assert body["me"] == {"id": 1, "name": "Alice"}
@@ -735,8 +739,8 @@ def test_overview_unexpected_exception_is_folded(client, api, monkeypatch):
     assert "boom" in body["detail"]
 
 
-def test_overview_missing_config_is_folded(client, monkeypatch):
-    monkeypatch.delenv("KANBOARD_API_TOKEN", raising=False)
+def test_overview_missing_config_is_folded(client, dashboard_services):
+    dashboard_services.active.pop("KANBOARD_API_TOKEN", None)
     resp = client.get(PREFIX + "/board")
     assert resp.status_code == 200
     body = resp.json()
@@ -834,7 +838,7 @@ def test_project_board_card_fields(client, now, upstream):
     todo = [c for c in lane["columns"] if c["title"] == "待办"][0]
     assert [t["id"] for t in todo["tasks"]] == [68, 69]
     assert todo["tasks"][0]["owner_name"] == "Alice"
-    assert todo["tasks"][1]["owner_name"] == "未分配"
+    assert todo["tasks"][1]["owner_name"] == "Unassigned"
 
 
 def test_project_board_closed_cards_excluded_from_every_count(client, upstream):
@@ -864,7 +868,7 @@ def test_project_board_empty_project_returns_empty_swimlanes(client, upstream):
     body = client.get(PREFIX + "/board/99").json()
     assert body["id"] == 99
     assert body["name"] == "【空】空项目"
-    assert body["owner_name"] == "未分配"
+    assert body["owner_name"] == "Unassigned"
     assert body["swimlanes"] == []
 
 
@@ -922,8 +926,8 @@ def test_project_board_upstream_failure_is_folded(client, upstream):
     assert body["detail"]
 
 
-def test_project_board_missing_config_is_folded(client, monkeypatch):
-    monkeypatch.delenv("KANBOARD_URL", raising=False)
+def test_project_board_missing_config_is_folded(client, dashboard_services):
+    dashboard_services.active.pop("KANBOARD_URL", None)
     resp = client.get(PREFIX + "/board/1")
     assert resp.status_code == 200
     body = resp.json()
@@ -998,8 +1002,8 @@ def test_task_detail_comments_sorted_and_named(client, now, upstream):
     first, second = body["comments"]
     assert first["text"] == "第一条评论"
     assert first["date_creation"] == int(now) - 7200
-    # user 9 is not in getAllUsers -> falls back to 未分配, user 1 -> Alice
-    assert first["user_id"] == 9 and first["user_name"] == "未分配"
+    # user 9 is not in getAllUsers -> falls back to Unassigned, user 1 -> Alice
+    assert first["user_id"] == 9 and first["user_name"] == "Unassigned"
     assert second["user_name"] == "Alice"
 
 
@@ -1008,7 +1012,7 @@ def test_task_detail_without_comments_returns_empty_list(client, upstream):
     assert body["comments"] == []
     assert body["nb_comments"] == 0
     assert body["category_name"] == "运营"
-    assert body["owner_name"] == "未分配"
+    assert body["owner_name"] == "Unassigned"
     assert body["column_name"] == "进行中"
     assert body["swimlane_name"] == "内容运营"
     assert body["url"] == "http://kanboard.invalid:8080/task/38"
@@ -1019,7 +1023,7 @@ def test_task_detail_missing_task_is_folded(client, upstream):
     assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is False
-    assert body["error"] == "任务不存在"
+    assert body["error"] == "Task not found"
 
 
 def test_task_detail_404_is_not_cached(client, upstream):
@@ -1050,8 +1054,8 @@ def test_task_detail_upstream_failure_is_folded(client, upstream):
     assert body["detail"]
 
 
-def test_task_detail_missing_config_is_folded(client, monkeypatch):
-    monkeypatch.delenv("KANBOARD_API_TOKEN", raising=False)
+def test_task_detail_missing_config_is_folded(client, dashboard_services):
+    dashboard_services.active.pop("KANBOARD_API_TOKEN", None)
     body = client.get(PREFIX + "/task/75").json()
     assert body["ok"] is False
     assert "KANBOARD_API_TOKEN" in body["error"]

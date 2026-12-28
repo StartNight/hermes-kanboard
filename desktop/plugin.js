@@ -67,7 +67,7 @@ const EN = {
   noProjects: 'No projects found',
   notConfiguredTitle: 'Kanboard is not reachable',
   notConfiguredBody:
-    'Set KANBOARD_URL and KANBOARD_API_TOKEN in ~/.hermes/.env, then refresh. The plugin reads them from the environment.',
+    'Configure KANBOARD_URL and KANBOARD_API_TOKEN in your active Hermes profile secrets (~/.hermes/.env), then refresh.',
   retry: 'Try again',
   overview: 'Overview',
   projectList: 'Project management',
@@ -244,7 +244,9 @@ const EN = {
   searchResultsTitle: 'Search',
   searchedProjects: 'projects',
   backToOverview: 'Back to dashboard',
-  sortByProject: 'Project ↑'
+  sortByProject: 'Project ↑',
+  searchByColumnQuery: 'column:"Work in progress"',
+  agoSuffix: ' ago'
 }
 
 const ZH = {
@@ -439,7 +441,9 @@ const ZH = {
   searchResultsTitle: '查找',
   searchedProjects: '个项目',
   backToOverview: '返回概览',
-  sortByProject: '按项目 ↑'
+  sortByProject: '按项目 ↑',
+  searchByColumnQuery: 'column:"进行中"',
+  agoSuffix: '前'
 }
 
 // ── Official Kanboard 1.2.x task color palette (1:1 from getDefaultTaskColors) ─
@@ -1447,7 +1451,7 @@ function SearchView({
   const sampleProjName = (projects[0] && projects[0].name) || 'My project'
   const examples = [
     { label: t('searchByProject'), query: `project:"${sampleProjName}"` },
-    { label: t('searchByColumn'), query: 'column:"进行中"' },
+    { label: t('searchByColumn'), query: t('searchByColumnQuery') },
     { label: t('searchByAssignee'), query: 'assignee:nobody' },
     { label: t('searchByColor'), query: 'color:Blue' },
     { label: t('searchByCategory'), query: 'category:none' },
@@ -3696,7 +3700,7 @@ function TaskView({ task, isDark, qc, t, onDeleted, onOpenTask }) {
   const prog = subtaskProgress(task)
   const path = [task.project_name, task.swimlane_name, task.column_name].filter(Boolean)
   const dateText = (value, days) =>
-    fmtDate(value) ? `${fmtDate(value)}${days === null || days === undefined ? '' : `（${days}${t('days')}前）`}` : ''
+    fmtDate(value) ? `${fmtDate(value)}${days === null || days === undefined ? '' : ` (${days}${t('days')}${t('agoSuffix')})`}` : ''
 
   const fmtBytes = n => {
     const num = Number(n) || 0
@@ -5085,7 +5089,11 @@ function TaskView({ task, isDark, qc, t, onDeleted, onOpenTask }) {
 // ── page shell (independent full-screen panel) ───────────────────────────────
 
 function KanboardPage() {
-  const t = usePluginI18n(ID)
+  const rawT = usePluginI18n(ID)
+  const t = (key, vars) => {
+    const val = typeof rawT === 'function' ? rawT(key, vars) : ''
+    return val && val !== key ? val : (EN[key] || key)
+  }
   const qc = useQueryClient()
   const isDark = useIsDarkMode()
 

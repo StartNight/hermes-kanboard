@@ -70,13 +70,74 @@ def _load_module() -> ModuleType:
     return module
 
 
+class FakeSecrets:
+    def __init__(self, values: dict[str, str]) -> None:
+        self.values = values
+
+    def get(self, name: str) -> str | None:
+        return self.values.get(name)
+
+
+class FakeServices:
+    def __init__(self, values: dict[str, str]) -> None:
+        self.secrets = FakeSecrets(values)
+
+
+class FakeDashboardServices:
+    """Mutable per-request DashboardServices stub for testing profile isolation."""
+
+    def __init__(self, initial: dict[str, str] | None = None) -> None:
+        self.active: dict[str, str] = dict(
+            {"KANBOARD_URL": FAKE_URL, "KANBOARD_API_TOKEN": FAKE_TOKEN}
+            if initial is None
+            else initial
+        )
+
+    @property
+    def services(self) -> FakeServices:
+        return FakeServices(self.active)
+
+
+def make_test_app(
+    api: ModuleType,
+    dashboard_services: FakeDashboardServices,
+    *,
+    prefix: str = "/api/plugins/kanboard",
+    desktop_principal: dict | None = None,
+    hosted_authenticated: bool | None = None,
+):
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def _stamp_auth(request, call_next):
+        if desktop_principal is not None:
+            request.state.native_http_principal = desktop_principal
+        if hosted_authenticated is not None:
+            request.state.hosted_http_authenticated = hosted_authenticated
+        return await call_next(request)
+
+    app.include_router(api.dashboard_backend.build_router(dashboard_services), prefix=prefix)
+    return app
+
+
 @pytest.fixture()
 def api(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     module = _load_module()
-    monkeypatch.setenv("KANBOARD_URL", FAKE_URL)
-    monkeypatch.setenv("KANBOARD_API_TOKEN", FAKE_TOKEN)
+    monkeypatch.delenv("KANBOARD_URL", raising=False)
+    monkeypatch.delenv("KANBOARD_API_TOKEN", raising=False)
+    monkeypatch.delenv("KANBOARD_USER_ID", raising=False)
     module._reset_cache()
+    with module._OPENER_LOCK:
+        module._OPENER_STATE["proxies"] = None
+        module._OPENER_STATE["opener"] = None
     return module
+
+
+@pytest.fixture()
+def dashboard_services() -> FakeDashboardServices:
+    return FakeDashboardServices()
 
 
 class FakeResponse:

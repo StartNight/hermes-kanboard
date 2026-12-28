@@ -1,115 +1,77 @@
 """Kanboard plugin backend — mounted at /api/plugins/kanboard/.
 
-Interactive Kanboard backend for Hermes Desktop and Web Dashboard. Communicates
-directly with the Kanboard JSON-RPC endpoint (``jsonrpc.php``).
+Interactive Kanboard backend for Hermes Desktop (read/write) and the Hermes Web
+Dashboard (strictly read-only). Communicates directly with the Kanboard JSON-RPC
+endpoint (``jsonrpc.php``).
 
-Routes (all plain ``def`` so FastAPI runs blocking I/O in its worker threadpool):
+Architecture & security guarantees:
 
-Read routes:
-* ``GET /health``               — connectivity probe (``getVersion``)
-* ``GET /board``                — dashboard overview: summary, every project with
-                                  its 5 column counters, flat open-task list
-* ``GET /board/{project_id}``   — one project's swimlanes × columns × cards + metadata
-* ``GET /task/{task_id}``       — one task with subtasks, comments, metadata & URL
-* ``GET /project/{project_id}`` — deprecated alias of ``/board/{project_id}``
-
-Write routes (all invalidate cache on success and fold errors to HTTP 200):
-* ``POST   /tasks``                 — create task (``createTask``)
-* ``PATCH  /task/{task_id}``        — update task fields (``updateTask``)
-* ``POST   /task/{task_id}/move``   — move column/swimlane/position (``moveTaskPosition``)
-* ``POST   /task/{task_id}/close``  — close task (``closeTask``)
-* ``POST   /task/{task_id}/open``   — reopen task (``openTask``)
-* ``DELETE /task/{task_id}``        — delete task (``removeTask``)
-* ``POST   /task/{task_id}/comments``  — add comment (``createComment``)
-* ``PATCH  /comment/{comment_id}``     — edit comment (``updateComment``)
-* ``DELETE /comment/{comment_id}``     — delete comment (``removeComment``)
-* ``POST   /task/{task_id}/subtasks``  — add subtask (``createSubtask``)
-* ``PATCH  /subtask/{subtask_id}``     — update/toggle subtask (``updateSubtask``)
-* ``DELETE /subtask/{subtask_id}``     — delete subtask (``removeSubtask``)
-
-Design notes (verified against a live Kanboard 1.2.58 instance):
-
-* ``getBoard(project_id)`` is the single source of truth for a project: its top
-  level is the list of swimlanes, each with ``columns``, each with ``tasks``,
-  ``nb_open_tasks`` (the cross-swimlane counter of open tasks) and
-  ``nb_visible_tasks_across_swimlane`` (the same counter but including closed
-  cards). It also returns already-closed cards (``is_active == 0``) that still
-  sit in an open column — the web board hides those, so the plugin filters
-  them out and counts via ``nb_open_tasks`` to stay in sync with the web UI.
-* ``getSubtasks`` does not exist on Kanboard's JSON-RPC API (``Method not found``);
-  subtask lists are fetched via ``getAllSubtasks``. ``getMe`` / ``getMyDashboard``
-  answer 403 for API-token auth, so the "current user" is resolved from
-  ``getAllUsers`` (or ``KANBOARD_USER_ID``).
-* ``priority`` is 0..3 -> P0..P3. ``time_estimated`` / ``time_spent`` are hours.
-  ``date_*`` fields are unix seconds, ``0`` meaning "not set".
-* ``getTask`` returns a ``url`` built from Kanboard's own ``application_url``
-  (often ``http://localhost/...``), so the real link is rebuilt from the
-  configured ``KANBOARD_URL`` instead.
-
-Constraints honoured here:
-
+* Exports ``dashboard_backend`` (``DashboardBackend`` protocol) instead of a raw
+  module-level ``router``. Every HTTP handler reads ``services.services.secrets``
+  for the requesting profile and binds it via ``use_scoped_env(...)`` (propagated
+  to worker threads via ``contextvars.copy_context().run``) with no ``os.environ``
+  fallback.
+* Uses a module-private ``urllib.request.OpenerDirector`` (never mutating the
+  process-wide ``urllib.request.install_opener``) that refreshes whenever proxy
+  settings change and refuses all HTTP 3xx redirects (including off-origin
+  redirects) so Basic credentials are never forwarded to another origin.
+* All mutating routes (``POST``, ``PATCH``, ``PUT``, ``DELETE``) enforce
+  ``_require_desktop_write`` so the Web Dashboard stays strictly read-only and
+  anonymous callers receive HTTP 403.
 * Standard library only (``urllib.request``) — no third-party HTTP client.
-* No hard-coded credentials: the URL and API token come from ``KANBOARD_URL`` /
-  ``KANBOARD_API_TOKEN`` (and the optional ``KANBOARD_USER_ID``).
-* Handlers never let an upstream failure escape: every error is folded into
-  ``{"ok": false, "error": <human message>, "detail": <technical detail>}`` with
-  HTTP 200, so the frontends render an empty state instead of a 500.
-* 30 s TTL cache per payload (``?refresh=1`` bypasses it); error payloads are
-  never cached.
+* Defaults to English for all labels and error messages.
+* 30 s TTL cache per profile scope (``?refresh=1`` bypasses it); error payloads
+  are never cached.
 """
 from __future__ import annotations
 
 import base64
 import contextlib
 import contextvars
+import hashlib
 import json
 import os
 import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
-    from fastapi import APIRouter, Body
-
-    router: Any = APIRouter()
+    from fastapi import APIRouter, Body, Depends, HTTPException, Request
 except ImportError:  # pragma: no cover - only when imported outside the dashboard
+    APIRouter = Any  # type: ignore[misc, assignment]
+    Request = Any  # type: ignore[misc, assignment]
 
     def Body(default: Any = None, **_kwargs: Any) -> Any:  # type: ignore[misc]
         return default
 
-    class _FallbackRouter:
-        def _route(self, *_args: Any, **_kwargs: Any):
-            def decorator(fn: Any) -> Any:
-                return fn
+    def Depends(dependency: Any = None, **_kwargs: Any) -> Any:  # type: ignore[misc]
+        return dependency
 
-            return decorator
-
-        get = _route
-        post = _route
-        patch = _route
-        put = _route
-        delete = _route
-
-    router = _FallbackRouter()
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: Any = None) -> None:
+            super().__init__(str(detail or status_code))
+            self.status_code = status_code
+            self.detail = detail
 
 CACHE_TTL = 30.0
 RPC_TIMEOUT = 8.0
 MAX_WORKERS = 8
 
-# Column titles that count as "in progress" for the board summary.
-_IN_PROGRESS_TITLES = ("进行中", "in progress", "doing", "开发中")
-# Column titles treated as the closed bucket of a project.
-_CLOSED_TITLES = ("关闭", "closed", "close")
-# The five counters every project row shows, in display order.
-_CANONICAL_COLUMNS = ("待办", "预备", "进行中", "完成", "关闭")
-_CLOSED_BUCKET = "关闭"
+# Column titles that count as "in progress" for the board summary (English + Chinese).
+_IN_PROGRESS_TITLES = ("in progress", "work in progress", "doing", "进行中", "开发中")
+# Column titles treated as the closed bucket of a project (English + Chinese).
+_CLOSED_TITLES = ("closed", "close", "关闭")
+# Default English Kanboard column names used only when a project has no columns yet.
+_CANONICAL_COLUMNS = ("Backlog", "Ready", "Work in progress", "Done", "Closed")
+_CLOSED_BUCKET = "Closed"
 
 _PRIORITY_LABELS = {0: "P0", 1: "P1", 2: "P2", 3: "P3"}
-_SUBTASK_STATUS_LABELS = {0: "待办", 1: "进行中", 2: "已完成"}
+_SUBTASK_STATUS_LABELS = {0: "Todo", 1: "In progress", 2: "Done"}
 _TASK_COLORS = (
     "yellow",
     "blue",
@@ -130,11 +92,13 @@ _TASK_COLORS = (
 )
 
 _LOCK = threading.Lock()
-_CACHE: Dict[str, Any] = {"at": 0.0, "payload": None, "url": ""}
+_CACHE: Dict[str, Any] = {"at": 0.0, "payload": None, "url": "", "scope": ""}
 _DETAIL_CACHE: Dict[str, Dict[str, Any]] = {}
 _SCOPED_ENV: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar(
     "kanboard_scoped_env", default=None
 )
+_OPENER_LOCK = threading.Lock()
+_OPENER_STATE: Dict[str, Any] = {"proxies": None, "opener": None}
 
 
 class KanboardError(Exception):
@@ -148,7 +112,7 @@ def use_scoped_env(
     token: Optional[str] = None,
     user_id: Optional[str] = None,
 ) -> Iterator[None]:
-    """Bind per-agent Kanboard credentials for the duration of a tool call."""
+    """Bind per-profile Kanboard credentials for the duration of a call."""
     env: Dict[str, str] = {}
     if url is not None:
         env["KANBOARD_URL"] = str(url).strip()
@@ -164,10 +128,11 @@ def use_scoped_env(
 
 
 def _get_env(name: str) -> str:
+    """Read a Kanboard setting strictly from the active profile scope (no os.environ fallback)."""
     scoped = _SCOPED_ENV.get()
-    if scoped is not None and name in scoped:
-        return scoped[name]
-    return os.environ.get(name, "").strip()
+    if scoped is None:
+        return ""
+    return scoped.get(name, "").strip()
 
 
 def _submit(pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -184,8 +149,15 @@ def _token() -> str:
     return _get_env("KANBOARD_API_TOKEN")
 
 
+def _scope_key() -> str:
+    """Non-secret per-profile cache scope key (isolates URL, token, and user_id)."""
+    tok = _token()
+    tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16] if tok else ""
+    return f"{_url()}|{tok_hash}|{_get_env('KANBOARD_USER_ID')}"
+
+
 def missing_config() -> List[str]:
-    """Environment variables the plugin still needs."""
+    """Secrets the plugin still needs in the active profile."""
     missing: List[str] = []
     if not _url():
         missing.append("KANBOARD_URL")
@@ -213,28 +185,66 @@ def _hours(value: Any) -> Optional[Any]:
 
 
 # ---------------------------------------------------------------------------
-# Kanboard JSON-RPC client
+# Kanboard JSON-RPC client (module-private opener, refuses all 3xx redirects)
 # ---------------------------------------------------------------------------
 
 
-def _refresh_stale_opener() -> None:
-    """Keep urllib's lazily cached global opener aligned with current proxy settings.
+def _origin_of(raw_url: str) -> Tuple[str, str, int]:
+    """Return ``(scheme, hostname, port)`` normalized for origin comparison."""
+    parts = urllib.parse.urlsplit(raw_url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, port)
 
-    ``urllib.request.urlopen`` builds ``urllib.request._opener`` on first use and keeps
-    its ``ProxyHandler`` forever. In a long-lived host process (e.g. Hermes gateway or
-    plugin host) that first called ``urlopen`` while a local proxy was up, later calls
-    keep dialling that dead proxy port after the proxy exits or changes port, failing
-    with ``Connection refused`` even though ``getproxies()`` no longer returns it.
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects on Kanboard JSON-RPC POST requests.
+
+    Kanboard's ``jsonrpc.php`` endpoint always returns HTTP 200 for valid JSON-RPC
+    calls. Following a 3xx redirect on a POST carrying ``Authorization: Basic ...``
+    risks leaking credentials to an off-origin host (or indicates a misconfigured
+    ``KANBOARD_URL`` / hijacked proxy), so every redirect is rejected fail-closed.
     """
-    opener = getattr(urllib.request, "_opener", None)
-    if opener is None:
-        return
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        src_url = req.full_url
+        target_url = urllib.parse.urljoin(src_url, newurl)
+        src_origin = _origin_of(src_url)
+        dst_origin = _origin_of(target_url)
+        if src_origin != dst_origin:
+            raise KanboardError(
+                f"Refusing off-origin HTTP {code} redirect from "
+                f"{src_origin[0]}://{src_origin[1]}:{src_origin[2]} to "
+                f"{dst_origin[0]}://{dst_origin[1]}:{dst_origin[2]}"
+            )
+        raise KanboardError(
+            f"Refusing HTTP {code} redirect from Kanboard JSON-RPC endpoint; check KANBOARD_URL"
+        )
+
+
+def _get_rpc_opener() -> urllib.request.OpenerDirector:
+    """Return a module-private urllib opener that refuses redirects and refreshes
+    whenever proxy settings change, without mutating urllib's global opener."""
     proxies = urllib.request.getproxies()
-    for handler in getattr(opener, "handlers", ()):
-        if isinstance(handler, urllib.request.ProxyHandler):
-            if (getattr(handler, "proxies", None) or {}) != proxies:
-                urllib.request.install_opener(urllib.request.build_opener())
-            return
+    with _OPENER_LOCK:
+        if _OPENER_STATE["opener"] is None or _OPENER_STATE["proxies"] != proxies:
+            _OPENER_STATE["opener"] = urllib.request.build_opener(
+                urllib.request.ProxyHandler(proxies),
+                _NoRedirectHandler(),
+            )
+            _OPENER_STATE["proxies"] = dict(proxies)
+        return _OPENER_STATE["opener"]
 
 
 def _call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = RPC_TIMEOUT) -> Any:
@@ -243,9 +253,9 @@ def _call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float =
     token = _token()
     if not url or not token:
         need = " / ".join(missing_config()) or "KANBOARD_URL / KANBOARD_API_TOKEN"
-        raise KanboardError(f"Kanboard 未配置：缺少环境变量 {need}")
+        raise KanboardError(f"Kanboard is not configured: missing {need}")
     if not (url.startswith("http://") or url.startswith("https://")):
-        raise KanboardError("KANBOARD_URL 必须以 http:// 或 https:// 开头")
+        raise KanboardError("KANBOARD_URL must start with http:// or https://")
     # Never leak a token through a crash report; the value is only used below.
     auth = base64.b64encode(f"jsonrpc:{token}".encode("utf-8")).decode("ascii")
     payload = {
@@ -265,8 +275,8 @@ def _call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float =
     )
 
     try:
-        _refresh_stale_opener()
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        opener = _get_rpc_opener()
+        with opener.open(request, timeout=timeout) as response:
             status = _as_int(getattr(response, "status", 200), 200)
             if status != 200:
                 raise KanboardError(f"Kanboard HTTP {status}")
@@ -276,20 +286,20 @@ def _call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float =
     except urllib.error.HTTPError as exc:
         raise KanboardError(f"Kanboard HTTP {exc.code}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise KanboardError(f"Kanboard 不可达：{exc}") from exc
+        raise KanboardError(f"Kanboard unreachable: {exc}") from exc
 
     try:
         body = json.loads(raw.decode("utf-8", "replace"))
     except (ValueError, AttributeError) as exc:
-        raise KanboardError("Kanboard 返回了非 JSON 响应") from exc
+        raise KanboardError("Kanboard returned a non-JSON response") from exc
     if not isinstance(body, dict):
-        raise KanboardError("Kanboard 返回了意外的响应结构")
+        raise KanboardError("Kanboard returned an unexpected response structure")
     if body.get("error"):
         err = body["error"]
         message = err.get("message") if isinstance(err, dict) else str(err)
-        raise KanboardError(f"Kanboard RPC 错误：{message}")
+        raise KanboardError(f"Kanboard RPC error: {message}")
     if "result" not in body:
-        raise KanboardError("Kanboard RPC 响应缺少 result")
+        raise KanboardError("Kanboard RPC response is missing 'result'")
     return body["result"]
 
 
@@ -314,7 +324,7 @@ def _user_name(user_map: Dict[int, Dict[str, Any]], owner_id: Any) -> str:
         name = str(user.get("name") or user.get("username") or "").strip()
         if name:
             return name
-    return "未分配"
+    return "Unassigned"
 
 
 def _user_map(users: Any) -> Dict[int, Dict[str, Any]]:
@@ -465,13 +475,13 @@ def _column_meta(swimlanes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _counters(
     columns: List[Dict[str, Any]], cards: List[Tuple[int, Dict[str, Any]]]
 ) -> Tuple[List[Dict[str, Any]], int, int, int]:
-    """Five (or more) column counters for one project.
+    """Column counters for one project.
 
     ``cards`` is the flattened ``(column_id, raw task)`` list of the board. Open
     cards count towards their own column; closed cards (``is_active == 0``) count
-    towards the closed bucket — the project's own ``关闭`` column when it has one,
-    a synthetic ``关闭`` bucket otherwise, so every project row can show the same
-    five numbers.
+    towards the closed bucket — the project's own closed column when it has one,
+    or a synthetic ``Closed`` bucket otherwise. Projects with no columns fall back
+    to the default English Kanboard column names.
 
     Returns ``(buckets, open_total, in_progress_open, closed_total)``.
     """
@@ -487,6 +497,13 @@ def _counters(
         else:
             closed_total += 1
 
+    if not columns:
+        buckets = [
+            {"id": None, "title": title, "count": closed_total if title == _CLOSED_BUCKET else 0}
+            for title in _CANONICAL_COLUMNS
+        ]
+        return buckets, 0, 0, closed_total
+
     buckets: List[Dict[str, Any]] = []
     has_closed_bucket = False
     for column in columns:
@@ -498,13 +515,6 @@ def _counters(
         buckets.append({"id": column["id"], "title": column["title"], "count": count})
     if not has_closed_bucket:
         buckets.append({"id": None, "title": _CLOSED_BUCKET, "count": closed_total})
-    present = {bucket["title"] for bucket in buckets}
-    for title in _CANONICAL_COLUMNS:
-        if title not in present:
-            buckets.append({"id": None, "title": title, "count": 0})
-    order = {title: index for index, title in enumerate(_CANONICAL_COLUMNS)}
-    if all(bucket["title"] in order for bucket in buckets):
-        buckets.sort(key=lambda bucket: order[bucket["title"]])
     return buckets, sum(open_by_column.values()), in_progress_open, closed_total
 
 
@@ -522,7 +532,7 @@ def _build_board() -> Dict[str, Any]:
 
         projects = projects_future.result()
         if projects is None:
-            raise KanboardError("Kanboard 没有返回项目列表")
+            raise KanboardError("Kanboard did not return a project list")
         users = users_future.result() or []
         overdue = overdue_future.result() or []
 
@@ -557,7 +567,7 @@ def _build_board() -> Dict[str, Any]:
             if not isinstance(project, dict):
                 continue
             pid = _as_int(project.get("id"))
-            name = str(project.get("name") or f"项目 #{pid}")
+            name = str(project.get("name") or f"Project #{pid}")
             raw_board = boards_futures[pid].result()
             swimlanes = [s for s in raw_board if isinstance(s, dict)] if isinstance(raw_board, list) else []
             columns = _column_meta(swimlanes)
@@ -645,7 +655,7 @@ def _build_project_board(project_id: int) -> Dict[str, Any]:
 
         projects = projects_future.result()
         if projects is None:
-            raise KanboardError("Kanboard 没有返回项目列表")
+            raise KanboardError("Kanboard did not return a project list")
         users = users_future.result() or []
         raw_board = board_future.result() or []
         categories_raw = categories_future.result() or []
@@ -657,7 +667,7 @@ def _build_project_board(project_id: int) -> Dict[str, Any]:
                 project = item
                 break
     if project is None:
-        return {"ok": False, "error": f"项目 #{project_id} 不存在", "detail": "project not found"}
+        return {"ok": False, "error": f"Project #{project_id} not found", "detail": "project not found"}
 
     user_map = _user_map(users)
     swimlanes_raw = [s for s in raw_board if isinstance(s, dict)] if isinstance(raw_board, list) else []
@@ -720,7 +730,7 @@ def _build_project_board(project_id: int) -> Dict[str, Any]:
         "fetched_at": int(now),
         "cached": False,
         "id": project_id,
-        "name": str(project.get("name") or f"项目 #{project_id}"),
+        "name": str(project.get("name") or f"Project #{project_id}"),
         "description": str(project.get("description") or ""),
         "owner_id": _as_int(project.get("owner_id")),
         "owner_name": _user_name(user_map, project.get("owner_id")),
@@ -754,7 +764,7 @@ def _comments_payload(comments: Any, user_map: Dict[int, Dict[str, Any]]) -> Lis
                 "text": str(text or ""),
                 "date_creation": _as_int(comment.get("date_creation")),
                 "user_id": user_id,
-                "user_name": author or (_user_name(user_map, user_id) if user_id else "未分配"),
+                "user_name": author or (_user_name(user_map, user_id) if user_id else "Unassigned"),
             }
         )
     rows.sort(key=lambda row: (row["date_creation"], row["id"]))
@@ -777,7 +787,7 @@ def _subtasks_payload(subtasks: Any, user_map: Dict[int, Dict[str, Any]]) -> Lis
                 "status": status,
                 "status_label": _SUBTASK_STATUS_LABELS.get(status, str(item.get("status_name") or "")),
                 "user_id": user_id,
-                "user_name": author or (_user_name(user_map, user_id) if user_id else "未分配"),
+                "user_name": author or (_user_name(user_map, user_id) if user_id else "Unassigned"),
                 "time_estimated": _hours(item.get("time_estimated")),
                 "time_spent": _hours(item.get("time_spent")),
                 "position": _as_int(item.get("position")),
@@ -824,7 +834,7 @@ def _files_payload(files: Any, user_map: Dict[int, Dict[str, Any]]) -> List[Dict
                 "size": _as_int(item.get("size")),
                 "date": _as_int(item.get("date")),
                 "user_id": uid,
-                "user_name": author or (_user_name(user_map, uid) if uid else "未分配"),
+                "user_name": author or (_user_name(user_map, uid) if uid else "Unassigned"),
             }
         )
     rows.sort(key=lambda r: (r["date"], r["id"]))
@@ -900,7 +910,7 @@ def _build_task(task_id: int) -> Dict[str, Any]:
         projects = projects_future.result() or []
 
     if not isinstance(task, dict):
-        return {"ok": False, "error": "任务不存在", "detail": f"task #{task_id} not found"}
+        return {"ok": False, "error": "Task not found", "detail": f"task #{task_id} not found"}
 
     user_map = _user_map(users)
     project_id = _as_int(task.get("project_id"))
@@ -912,7 +922,7 @@ def _build_task(task_id: int) -> Dict[str, Any]:
             if not isinstance(project, dict):
                 continue
             pid = _as_int(project.get("id"))
-            pname = str(project.get("name") or f"项目 #{pid}")
+            pname = str(project.get("name") or f"Project #{pid}")
             if pid == project_id:
                 project_name = pname
             if pid:
@@ -1108,18 +1118,20 @@ def _reset_cache() -> None:
         _CACHE["at"] = 0.0
         _CACHE["payload"] = None
         _CACHE["url"] = ""
+        _CACHE["scope"] = ""
         _DETAIL_CACHE.clear()
 
 
 def _cached_board(refresh: bool = False) -> Dict[str, Any]:
     now = time.time()
     cur_url = _url()
+    cur_scope = _scope_key()
     with _LOCK:
         payload = _CACHE.get("payload")
         if (
             not refresh
             and payload is not None
-            and _CACHE.get("url") == cur_url
+            and _CACHE.get("scope") == cur_scope
             and (now - float(_CACHE.get("at") or 0.0)) < CACHE_TTL
         ):
             hit = dict(payload)
@@ -1130,6 +1142,7 @@ def _cached_board(refresh: bool = False) -> Dict[str, Any]:
         _CACHE["at"] = time.time()
         _CACHE["payload"] = fresh
         _CACHE["url"] = cur_url
+        _CACHE["scope"] = cur_scope
     return fresh
 
 
@@ -1137,12 +1150,13 @@ def _cached_detail(key: str, builder: Callable[[], Dict[str, Any]], refresh: boo
     """30 s TTL cache for one /board/{id} or /task/{id} payload. Errors are never cached."""
     now = time.time()
     cur_url = _url()
+    cur_scope = _scope_key()
     with _LOCK:
         entry = _DETAIL_CACHE.get(key)
         if (
             entry is not None
             and not refresh
-            and entry.get("url") == cur_url
+            and entry.get("scope") == cur_scope
             and (now - float(entry.get("at") or 0.0)) < CACHE_TTL
         ):
             hit = dict(entry["payload"])
@@ -1151,7 +1165,12 @@ def _cached_detail(key: str, builder: Callable[[], Dict[str, Any]], refresh: boo
     fresh = builder()
     if fresh.get("ok") is not False:
         with _LOCK:
-            _DETAIL_CACHE[key] = {"at": time.time(), "payload": fresh, "url": cur_url}
+            _DETAIL_CACHE[key] = {
+                "at": time.time(),
+                "payload": fresh,
+                "url": cur_url,
+                "scope": cur_scope,
+            }
     return fresh
 
 
@@ -1159,74 +1178,69 @@ def _error_payload(error: str, detail: Any = "") -> Dict[str, Any]:
     return {"ok": False, "error": error, "detail": str(detail)}
 
 
-def _fold(exc: Exception, fallback: str) -> Dict[str, Any]:
+def _fold(exc: Exception, fallback: str = "Kanboard is not connected") -> Dict[str, Any]:
     message = str(exc)
-    human = "Kanboard 未连接" if "未配置" not in message else message
+    human = message if ("not configured" in message.lower() or "redirect" in message.lower()) else fallback
     return _error_payload(human, message)
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Read operations (used by both HTTP routes and Hermes Agent tools)
 # ---------------------------------------------------------------------------
 
 
-@router.get("/health")
 def health() -> Dict[str, Any]:
     missing = missing_config()
     if missing:
         return {
             "ok": False,
             "error": (
-                "Kanboard 未配置：缺少环境变量 "
+                "Kanboard is not configured: missing "
                 + ", ".join(missing)
-                + "。请在 Hermes 环境里设置 KANBOARD_URL（如 http://your-kanboard:8080）"
-                "与 KANBOARD_API_TOKEN（Kanboard 设置 → API 里创建）后重启。"
+                + ". Configure KANBOARD_URL (e.g. https://kanboard.example.com) and "
+                "KANBOARD_API_TOKEN (Kanboard -> Settings -> API) in your Hermes profile secrets."
             ),
             "missing_env": missing,
         }
     try:
         version = _call("getVersion")
     except KanboardError as exc:
-        return {"ok": False, "error": "Kanboard 不可达", "detail": str(exc)}
+        return {"ok": False, "error": "Kanboard is unreachable", "detail": str(exc)}
     return {"ok": True, "kanboard_version": str(version), "url": _url()}
 
 
-@router.get("/board")
 def board(refresh: bool = False) -> Dict[str, Any]:
     try:
         return _cached_board(refresh=refresh)
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:  # never bubble a 500 to the dashboard
-        return _error_payload("Kanboard 看板读取失败", exc)
+        return _error_payload("Failed to load Kanboard overview", exc)
 
 
-@router.get("/board/{project_id}")
 def project_board(project_id: int, refresh: bool = False) -> Dict[str, Any]:
     try:
         return _cached_detail(
             f"board:{project_id}", lambda: _build_project_board(project_id), refresh=refresh
         )
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:  # never bubble a 500 to the dashboard
-        return _error_payload("Kanboard 项目看板读取失败", exc)
+        return _error_payload("Failed to load Kanboard project board", exc)
 
 
-@router.get("/project/{project_id}")
 def project(project_id: int, refresh: bool = False) -> Dict[str, Any]:
-    """Deprecated v1 alias of ``/board/{project_id}`` (kept for old bookmarks)."""
+    """Deprecated alias of ``/board/{project_id}`` (kept for old bookmarks)."""
     return project_board(project_id, refresh=refresh)
 
 
-@router.get("/task/{task_id}")
 def task(task_id: int, refresh: bool = False) -> Dict[str, Any]:
     try:
         return _cached_detail(f"task:{task_id}", lambda: _build_task(task_id), refresh=refresh)
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:  # never bubble a 500 to the dashboard
-        return _error_payload("Kanboard 任务详情读取失败", exc)
+        return _error_payload("Failed to load Kanboard task details", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1252,15 +1266,15 @@ def _default_user_id() -> int:
     return _as_int(me.get("id") if me else 1, 1)
 
 
-@router.post("/tasks")
-def create_task(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_task(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         title = str(payload.get("title") or "").strip()
         project_id = _as_int(payload.get("project_id"))
         if not title:
-            return _error_payload("任务标题不能为空", "missing title")
+            return _error_payload("Task title cannot be empty", "missing title")
         if project_id <= 0:
-            return _error_payload("必须指定有效项目", "missing project_id")
+            return _error_payload("A valid project_id is required", "missing project_id")
 
         params: Dict[str, Any] = {"project_id": project_id, "title": title}
         if payload.get("description") is not None:
@@ -1290,23 +1304,23 @@ def create_task(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
 
         created = _call("createTask", params)
         if not created:
-            return _error_payload("创建任务失败", "Kanboard createTask returned false")
+            return _error_payload("Failed to create task", "Kanboard createTask returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("创建任务失败", exc)
+        return _error_payload("Failed to create task", exc)
 
 
-@router.patch("/task/{task_id}")
-def update_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_task(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         params: Dict[str, Any] = {"id": task_id}
         if "title" in payload:
             title = str(payload.get("title") or "").strip()
             if not title:
-                return _error_payload("任务标题不能为空", "empty title")
+                return _error_payload("Task title cannot be empty", "empty title")
             params["title"] = title
         if "description" in payload:
             params["description"] = str(payload.get("description") or "")
@@ -1329,24 +1343,24 @@ def update_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dic
 
         ok = _call("updateTask", params)
         if not ok:
-            return _error_payload("更新任务失败", "Kanboard updateTask returned false")
+            return _error_payload("Failed to update task", "Kanboard updateTask returned false")
         _reset_cache()
         return {"ok": True, "id": task_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新任务失败", exc)
+        return _error_payload("Failed to update task", exc)
 
 
-@router.post("/task/{task_id}/move")
-def move_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def move_task(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         project_id = _as_int(payload.get("project_id"))
         column_id = _as_int(payload.get("column_id"))
         swimlane_id = _as_int(payload.get("swimlane_id"))
         position = max(1, _as_int(payload.get("position"), 1))
         if project_id <= 0 or column_id <= 0 or swimlane_id <= 0:
-            return _error_payload("移动任务缺少项目/列/泳道参数", "missing move targets")
+            return _error_payload("Moving a task requires project_id, column_id, and swimlane_id", "missing move targets")
 
         ok = _call(
             "moveTaskPosition",
@@ -1359,112 +1373,108 @@ def move_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[
             },
         )
         if not ok:
-            return _error_payload("移动任务失败", "Kanboard moveTaskPosition returned false")
+            return _error_payload("Failed to move task", "Kanboard moveTaskPosition returned false")
         _reset_cache()
         return {"ok": True, "id": task_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("移动任务失败", exc)
+        return _error_payload("Failed to move task", exc)
 
 
-@router.post("/task/{task_id}/close")
 def close_task(task_id: int) -> Dict[str, Any]:
     try:
         ok = _call("closeTask", {"task_id": task_id})
         if not ok:
-            return _error_payload("关闭任务失败", "Kanboard closeTask returned false")
+            return _error_payload("Failed to close task", "Kanboard closeTask returned false")
         _reset_cache()
         return {"ok": True, "id": task_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("关闭任务失败", exc)
+        return _error_payload("Failed to close task", exc)
 
 
-@router.post("/task/{task_id}/open")
 def open_task(task_id: int) -> Dict[str, Any]:
     try:
         ok = _call("openTask", {"task_id": task_id})
         if not ok:
-            return _error_payload("重新打开任务失败", "Kanboard openTask returned false")
+            return _error_payload("Failed to reopen task", "Kanboard openTask returned false")
         _reset_cache()
         return {"ok": True, "id": task_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("重新打开任务失败", exc)
+        return _error_payload("Failed to reopen task", exc)
 
 
-@router.delete("/task/{task_id}")
 def delete_task(task_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeTask", {"task_id": task_id})
         if not ok:
-            return _error_payload("删除任务失败", "Kanboard removeTask returned false")
+            return _error_payload("Failed to delete task", "Kanboard removeTask returned false")
         _reset_cache()
         return {"ok": True, "id": task_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除任务失败", exc)
+        return _error_payload("Failed to delete task", exc)
 
 
-@router.post("/task/{task_id}/comments")
-def create_comment(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_comment(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         content = str(payload.get("content") or payload.get("text") or "").strip()
         if not content:
-            return _error_payload("评论内容不能为空", "empty comment")
+            return _error_payload("Comment content cannot be empty", "empty comment")
         user_id = _as_int(payload.get("user_id")) or _default_user_id()
         created = _call("createComment", {"task_id": task_id, "user_id": user_id, "content": content})
         if not created:
-            return _error_payload("发表评论失败", "Kanboard createComment returned false")
+            return _error_payload("Failed to add comment", "Kanboard createComment returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("发表评论失败", exc)
+        return _error_payload("Failed to add comment", exc)
 
 
-@router.patch("/comment/{comment_id}")
-def update_comment(comment_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_comment(comment_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         content = str(payload.get("content") or payload.get("text") or "").strip()
         if not content:
-            return _error_payload("评论内容不能为空", "empty comment")
+            return _error_payload("Comment content cannot be empty", "empty comment")
         ok = _call("updateComment", {"id": comment_id, "content": content})
         if not ok:
-            return _error_payload("更新评论失败", "Kanboard updateComment returned false")
+            return _error_payload("Failed to update comment", "Kanboard updateComment returned false")
         _reset_cache()
         return {"ok": True, "id": comment_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新评论失败", exc)
+        return _error_payload("Failed to update comment", exc)
 
 
-@router.delete("/comment/{comment_id}")
 def delete_comment(comment_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeComment", {"comment_id": comment_id})
         if not ok:
-            return _error_payload("删除评论失败", "Kanboard removeComment returned false")
+            return _error_payload("Failed to delete comment", "Kanboard removeComment returned false")
         _reset_cache()
         return {"ok": True, "id": comment_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除评论失败", exc)
+        return _error_payload("Failed to delete comment", exc)
 
 
-@router.post("/task/{task_id}/subtasks")
-def create_subtask(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_subtask(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         title = str(payload.get("title") or "").strip()
         if not title:
-            return _error_payload("子任务标题不能为空", "empty subtask title")
+            return _error_payload("Subtask title cannot be empty", "empty subtask title")
         params: Dict[str, Any] = {"task_id": task_id, "title": title}
         if payload.get("user_id") is not None and payload.get("user_id") != "":
             params["user_id"] = _as_int(payload["user_id"])
@@ -1474,31 +1484,31 @@ def create_subtask(task_id: int, payload: Dict[str, Any] = Body(default={})) -> 
                 params["time_estimated"] = val
         created = _call("createSubtask", params)
         if not created:
-            return _error_payload("添加子任务失败", "Kanboard createSubtask returned false")
+            return _error_payload("Failed to add subtask", "Kanboard createSubtask returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("添加子任务失败", exc)
+        return _error_payload("Failed to add subtask", exc)
 
 
-@router.patch("/subtask/{subtask_id}")
-def update_subtask(subtask_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_subtask(subtask_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         task_id = _as_int(payload.get("task_id"))
         if task_id <= 0:
-            return _error_payload("更新子任务缺少 task_id", "missing task_id")
+            return _error_payload("Updating a subtask requires task_id", "missing task_id")
         params: Dict[str, Any] = {"id": subtask_id, "task_id": task_id}
         if "status" in payload:
             status = _as_int(payload.get("status"), -1)
             if status not in (0, 1, 2):
-                return _error_payload("无效的子任务状态", f"invalid status {status}")
+                return _error_payload("Invalid subtask status", f"invalid status {status}")
             params["status"] = status
         if "title" in payload:
             title = str(payload.get("title") or "").strip()
             if not title:
-                return _error_payload("子任务标题不能为空", "empty subtask title")
+                return _error_payload("Subtask title cannot be empty", "empty subtask title")
             params["title"] = title
         if "user_id" in payload:
             params["user_id"] = _as_int(payload.get("user_id"))
@@ -1513,27 +1523,26 @@ def update_subtask(subtask_id: int, payload: Dict[str, Any] = Body(default={})) 
 
         ok = _call("updateSubtask", params)
         if not ok:
-            return _error_payload("更新子任务失败", "Kanboard updateSubtask returned false")
+            return _error_payload("Failed to update subtask", "Kanboard updateSubtask returned false")
         _reset_cache()
         return {"ok": True, "id": subtask_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新子任务失败", exc)
+        return _error_payload("Failed to update subtask", exc)
 
 
-@router.delete("/subtask/{subtask_id}")
 def delete_subtask(subtask_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeSubtask", {"subtask_id": subtask_id})
         if not ok:
-            return _error_payload("删除子任务失败", "Kanboard removeSubtask returned false")
+            return _error_payload("Failed to delete subtask", "Kanboard removeSubtask returned false")
         _reset_cache()
         return {"ok": True, "id": subtask_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除子任务失败", exc)
+        return _error_payload("Failed to delete subtask", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1586,11 +1595,11 @@ def _build_project_search(project_id: int, query: str) -> Dict[str, Any]:
     if isinstance(projects, list):
         for item in projects:
             if isinstance(item, dict) and _as_int(item.get("id")) == project_id:
-                project_name = str(item.get("name") or f"项目 #{project_id}")
+                project_name = str(item.get("name") or f"Project #{project_id}")
                 found = True
                 break
     if not found:
-        return {"ok": False, "error": f"项目 #{project_id} 不存在", "detail": "project not found"}
+        return {"ok": False, "error": f"Project #{project_id} not found", "detail": "project not found"}
 
     user_map = _user_map(users)
     me = _current_user(user_map)
@@ -1632,7 +1641,7 @@ def _build_global_search(query: str, project_id: int = 0) -> Dict[str, Any]:
         users_future = _submit(pool, _call, "getAllUsers")
         projects = projects_future.result()
         if projects is None:
-            raise KanboardError("Kanboard 没有返回项目列表")
+            raise KanboardError("Kanboard did not return a project list")
         users = users_future.result() or []
 
     user_map = _user_map(users)
@@ -1647,7 +1656,7 @@ def _build_global_search(query: str, project_id: int = 0) -> Dict[str, Any]:
         pid = _as_int(item.get("id"))
         if pid <= 0:
             continue
-        pname = str(item.get("name") or f"项目 #{pid}")
+        pname = str(item.get("name") or f"Project #{pid}")
         if project_id > 0 and pid != project_id:
             continue
         if proj_token:
@@ -1687,7 +1696,6 @@ def _build_global_search(query: str, project_id: int = 0) -> Dict[str, Any]:
     }
 
 
-@router.get("/search")
 def search_all_tasks(q: str = "status:open", project_id: int = 0, refresh: bool = False) -> Dict[str, Any]:
     try:
         clean_q = str(q or "").strip() or "status:open"
@@ -1698,12 +1706,11 @@ def search_all_tasks(q: str = "status:open", project_id: int = 0, refresh: bool 
             refresh=refresh,
         )
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("全局任务搜索失败", exc)
+        return _error_payload("Global task search failed", exc)
 
 
-@router.get("/board/{project_id}/search")
 def search_project_tasks(project_id: int, q: str = "status:open", refresh: bool = False) -> Dict[str, Any]:
     try:
         clean_q = str(q or "").strip() or "status:open"
@@ -1713,9 +1720,9 @@ def search_project_tasks(project_id: int, q: str = "status:open", refresh: bool 
             refresh=refresh,
         )
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("任务搜索失败", exc)
+        return _error_payload("Project task search failed", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1725,15 +1732,15 @@ def search_project_tasks(project_id: int, q: str = "status:open", refresh: bool 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
 
-@router.put("/task/{task_id}/tags")
-def set_task_tags(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def set_task_tags(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         project_id = _as_int(payload.get("project_id"))
         if project_id <= 0:
-            return _error_payload("设置标签缺少 project_id", "missing project_id")
+            return _error_payload("Updating tags requires project_id", "missing project_id")
         raw_tags = payload.get("tags")
         if not isinstance(raw_tags, list):
-            return _error_payload("tags 必须是数组", "invalid tags")
+            return _error_payload("tags must be a list", "invalid tags")
         tags = []
         for item in raw_tags:
             name = str(item or "").strip()
@@ -1741,118 +1748,118 @@ def set_task_tags(task_id: int, payload: Dict[str, Any] = Body(default={})) -> D
                 tags.append(name)
         ok = _call("setTaskTags", {"project_id": project_id, "task_id": task_id, "tags": tags})
         if not ok:
-            return _error_payload("更新标签失败", "Kanboard setTaskTags returned false")
+            return _error_payload("Failed to update tags", "Kanboard setTaskTags returned false")
         _reset_cache()
         return {"ok": True, "id": task_id, "tags": tags}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新标签失败", exc)
+        return _error_payload("Failed to update tags", exc)
 
 
-@router.post("/task/{task_id}/files")
-def upload_task_file(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def upload_task_file(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         project_id = _as_int(payload.get("project_id"))
         filename = os.path.basename(str(payload.get("filename") or "").strip())
         blob = str(payload.get("blob") or "").strip()
         if project_id <= 0:
-            return _error_payload("上传附件缺少 project_id", "missing project_id")
+            return _error_payload("Uploading an attachment requires project_id", "missing project_id")
         if not filename:
-            return _error_payload("文件名不能为空", "missing filename")
+            return _error_payload("Filename cannot be empty", "missing filename")
         if not blob:
-            return _error_payload("文件内容不能为空", "missing blob")
+            return _error_payload("File content cannot be empty", "missing blob")
         try:
             decoded = base64.b64decode(blob, validate=True)
         except Exception as exc:
-            return _error_payload("附件内容不是合法的 Base64 数据", exc)
+            return _error_payload("Attachment payload is not valid Base64", exc)
         if len(decoded) > MAX_UPLOAD_BYTES:
-            return _error_payload("附件大小超过 8 MB 限制", f"size={len(decoded)}")
+            return _error_payload("Attachment exceeds the 8 MB size limit", f"size={len(decoded)}")
 
         created = _call(
             "createTaskFile",
             {"project_id": project_id, "task_id": task_id, "filename": filename, "blob": blob},
         )
         if not created:
-            return _error_payload("上传附件失败", "Kanboard createTaskFile returned false")
+            return _error_payload("Failed to upload attachment", "Kanboard createTaskFile returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created), "filename": filename}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("上传附件失败", exc)
+        return _error_payload("Failed to upload attachment", exc)
 
 
-@router.get("/file/{file_id}")
 def download_task_file(file_id: int) -> Dict[str, Any]:
     try:
         blob = _call("downloadTaskFile", {"file_id": file_id})
         if not isinstance(blob, str) or not blob:
-            return _error_payload("附件不存在或无法下载", f"file #{file_id} empty")
+            return _error_payload("Attachment not found or unreadable", f"file #{file_id} empty")
         return {"ok": True, "id": file_id, "blob": blob}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("下载附件失败", exc)
+        return _error_payload("Failed to download attachment", exc)
 
 
-@router.delete("/file/{file_id}")
 def delete_task_file(file_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeTaskFile", {"file_id": file_id})
         if not ok:
-            return _error_payload("删除附件失败", "Kanboard removeTaskFile returned false")
+            return _error_payload("Failed to delete attachment", "Kanboard removeTaskFile returned false")
         _reset_cache()
         return {"ok": True, "id": file_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除附件失败", exc)
+        return _error_payload("Failed to delete attachment", exc)
 
 
-@router.post("/task/{task_id}/links")
-def create_task_link(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_task_link(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         opposite_task_id = _as_int(payload.get("opposite_task_id"))
         link_id = _as_int(payload.get("link_id"))
         if opposite_task_id <= 0 or link_id <= 0:
-            return _error_payload("关联任务缺少目标任务 ID 或关系类型", "missing opposite_task_id/link_id")
+            return _error_payload(
+                "Creating an internal link requires opposite_task_id and link_id",
+                "missing opposite_task_id/link_id",
+            )
         if opposite_task_id == task_id:
-            return _error_payload("不能关联任务自身", "self link")
+            return _error_payload("A task cannot be linked to itself", "self link")
         created = _call(
             "createTaskLink",
             {"task_id": task_id, "opposite_task_id": opposite_task_id, "link_id": link_id},
         )
         if not created:
-            return _error_payload("添加关联任务失败", "Kanboard createTaskLink returned false")
+            return _error_payload("Failed to add internal link", "Kanboard createTaskLink returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("添加关联任务失败", exc)
+        return _error_payload("Failed to add internal link", exc)
 
 
-@router.delete("/task-link/{task_link_id}")
 def delete_task_link(task_link_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeTaskLink", {"task_link_id": task_link_id})
         if not ok:
-            return _error_payload("移除关联任务失败", "Kanboard removeTaskLink returned false")
+            return _error_payload("Failed to remove internal link", "Kanboard removeTaskLink returned false")
         _reset_cache()
         return {"ok": True, "id": task_link_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("移除关联任务失败", exc)
+        return _error_payload("Failed to remove internal link", exc)
 
 
-@router.post("/task/{task_id}/external-links")
-def create_external_link(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_external_link(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         url = str(payload.get("url") or "").strip()
         if not (url.startswith("http://") or url.startswith("https://")):
-            return _error_payload("外部链接必须以 http:// 或 https:// 开头", "invalid url")
+            return _error_payload("External link URL must start with http:// or https://", "invalid url")
         title = str(payload.get("title") or "").strip() or url
         link_type = str(payload.get("type") or "weblink").strip() or "weblink"
         dependency = str(payload.get("dependency") or "related").strip() or "related"
@@ -1867,40 +1874,39 @@ def create_external_link(task_id: int, payload: Dict[str, Any] = Body(default={}
             },
         )
         if not created:
-            return _error_payload("添加外部链接失败", "Kanboard createExternalTaskLink returned false")
+            return _error_payload("Failed to add external link", "Kanboard createExternalTaskLink returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("添加外部链接失败", exc)
+        return _error_payload("Failed to add external link", exc)
 
 
-@router.delete("/task/{task_id}/external-link/{link_id}")
 def delete_external_link(task_id: int, link_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeExternalTaskLink", {"task_id": task_id, "link_id": link_id})
         if not ok:
-            return _error_payload("删除外部链接失败", "Kanboard removeExternalTaskLink returned false")
+            return _error_payload("Failed to remove external link", "Kanboard removeExternalTaskLink returned false")
         _reset_cache()
         return {"ok": True, "id": link_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除外部链接失败", exc)
+        return _error_payload("Failed to remove external link", exc)
 
 
-@router.post("/task/{task_id}/duplicate")
-def duplicate_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def duplicate_task(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         project_id = _as_int(payload.get("project_id"))
         if project_id <= 0:
             current = _call("getTask", {"task_id": task_id})
             if not isinstance(current, dict):
-                return _error_payload("任务不存在", f"task #{task_id} not found")
+                return _error_payload("Task not found", f"task #{task_id} not found")
             project_id = _as_int(current.get("project_id"))
         if project_id <= 0:
-            return _error_payload("复制任务缺少目标项目 ID", "missing project_id")
+            return _error_payload("Duplicating a task requires a target project_id", "missing project_id")
         params: Dict[str, Any] = {"task_id": task_id, "project_id": project_id}
         if payload.get("swimlane_id"):
             params["swimlane_id"] = _as_int(payload["swimlane_id"])
@@ -1912,21 +1918,21 @@ def duplicate_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> 
             params["owner_id"] = _as_int(payload["owner_id"])
         created = _call("duplicateTaskToProject", params)
         if not created:
-            return _error_payload("复制任务失败", "Kanboard duplicateTaskToProject returned false")
+            return _error_payload("Failed to duplicate task", "Kanboard duplicateTaskToProject returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("复制任务失败", exc)
+        return _error_payload("Failed to duplicate task", exc)
 
 
-@router.post("/task/{task_id}/move-project")
-def move_task_to_project(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def move_task_to_project(task_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         project_id = _as_int(payload.get("project_id"))
         if project_id <= 0:
-            return _error_payload("移动任务缺少目标项目 ID", "missing project_id")
+            return _error_payload("Moving a task requires a target project_id", "missing project_id")
         params: Dict[str, Any] = {"task_id": task_id, "project_id": project_id}
         if payload.get("swimlane_id"):
             params["swimlane_id"] = _as_int(payload["swimlane_id"])
@@ -1938,13 +1944,13 @@ def move_task_to_project(task_id: int, payload: Dict[str, Any] = Body(default={}
             params["owner_id"] = _as_int(payload["owner_id"])
         ok = _call("moveTaskToProject", params)
         if not ok:
-            return _error_payload("跨项目移动任务失败", "Kanboard moveTaskToProject returned false")
+            return _error_payload("Failed to move task to project", "Kanboard moveTaskToProject returned false")
         _reset_cache()
         return {"ok": True, "id": task_id, "project_id": project_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("跨项目移动任务失败", exc)
+        return _error_payload("Failed to move task to project", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1976,7 +1982,7 @@ def _build_project_settings(project_id: int) -> Dict[str, Any]:
                 project = item
                 break
     if project is None:
-        return {"ok": False, "error": f"项目 #{project_id} 不存在", "detail": "project not found"}
+        return {"ok": False, "error": f"Project #{project_id} not found", "detail": "project not found"}
 
     user_map = _user_map(users)
     cols_out = [
@@ -2023,7 +2029,7 @@ def _build_project_settings(project_id: int) -> Dict[str, Any]:
         "cached": False,
         "project": {
             "id": project_id,
-            "name": str(project.get("name") or f"项目 #{project_id}"),
+            "name": str(project.get("name") or f"Project #{project_id}"),
             "description": str(project.get("description") or ""),
             "identifier": str(project.get("identifier") or ""),
             "owner_id": _as_int(project.get("owner_id")),
@@ -2039,7 +2045,6 @@ def _build_project_settings(project_id: int) -> Dict[str, Any]:
     }
 
 
-@router.get("/project/{project_id}/settings")
 def project_settings(project_id: int, refresh: bool = False) -> Dict[str, Any]:
     try:
         return _cached_detail(
@@ -2048,17 +2053,17 @@ def project_settings(project_id: int, refresh: bool = False) -> Dict[str, Any]:
             refresh=refresh,
         )
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("读取项目设置失败", exc)
+        return _error_payload("Failed to load project settings", exc)
 
 
-@router.post("/projects")
-def create_project(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_project(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         name = str(payload.get("name") or "").strip()
         if not name:
-            return _error_payload("项目名称不能为空", "missing name")
+            return _error_payload("Project name cannot be empty", "missing name")
         params: Dict[str, Any] = {"name": name}
         if payload.get("description") is not None:
             params["description"] = str(payload.get("description") or "")
@@ -2068,23 +2073,23 @@ def create_project(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]
             params["identifier"] = str(payload["identifier"]).strip()
         created = _call("createProject", params)
         if not created:
-            return _error_payload("创建项目失败", "Kanboard createProject returned false")
+            return _error_payload("Failed to create project", "Kanboard createProject returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("创建项目失败", exc)
+        return _error_payload("Failed to create project", exc)
 
 
-@router.patch("/project/{project_id}")
-def update_project(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_project(project_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         params: Dict[str, Any] = {"project_id": project_id}
         if "name" in payload:
             name = str(payload.get("name") or "").strip()
             if not name:
-                return _error_payload("项目名称不能为空", "empty name")
+                return _error_payload("Project name cannot be empty", "empty name")
             params["name"] = name
         if "description" in payload:
             params["description"] = str(payload.get("description") or "")
@@ -2094,35 +2099,34 @@ def update_project(project_id: int, payload: Dict[str, Any] = Body(default={})) 
             params["identifier"] = str(payload.get("identifier") or "").strip()
         ok = _call("updateProject", params)
         if not ok:
-            return _error_payload("更新项目失败", "Kanboard updateProject returned false")
+            return _error_payload("Failed to update project", "Kanboard updateProject returned false")
         _reset_cache()
         return {"ok": True, "id": project_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新项目失败", exc)
+        return _error_payload("Failed to update project", exc)
 
 
-@router.delete("/project/{project_id}")
 def delete_project(project_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeProject", {"project_id": project_id})
         if not ok:
-            return _error_payload("删除项目失败", "Kanboard removeProject returned false")
+            return _error_payload("Failed to delete project", "Kanboard removeProject returned false")
         _reset_cache()
         return {"ok": True, "id": project_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除项目失败", exc)
+        return _error_payload("Failed to delete project", exc)
 
 
-@router.post("/project/{project_id}/columns")
-def create_column(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_column(project_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         title = str(payload.get("title") or "").strip()
         if not title:
-            return _error_payload("列名称不能为空", "missing title")
+            return _error_payload("Column title cannot be empty", "missing title")
         params: Dict[str, Any] = {
             "project_id": project_id,
             "title": title,
@@ -2131,21 +2135,21 @@ def create_column(project_id: int, payload: Dict[str, Any] = Body(default={})) -
         }
         created = _call("addColumn", params)
         if not created:
-            return _error_payload("新增列失败", "Kanboard addColumn returned false")
+            return _error_payload("Failed to add column", "Kanboard addColumn returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("新增列失败", exc)
+        return _error_payload("Failed to add column", exc)
 
 
-@router.patch("/column/{column_id}")
-def update_column(column_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_column(column_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         title = str(payload.get("title") or "").strip()
         if not title:
-            return _error_payload("列名称不能为空", "missing title")
+            return _error_payload("Column title cannot be empty", "missing title")
         params: Dict[str, Any] = {
             "column_id": column_id,
             "title": title,
@@ -2154,56 +2158,58 @@ def update_column(column_id: int, payload: Dict[str, Any] = Body(default={})) ->
         }
         ok = _call("updateColumn", params)
         if not ok:
-            return _error_payload("更新列失败", "Kanboard updateColumn returned false")
+            return _error_payload("Failed to update column", "Kanboard updateColumn returned false")
         _reset_cache()
         return {"ok": True, "id": column_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新列失败", exc)
+        return _error_payload("Failed to update column", exc)
 
 
-@router.post("/project/{project_id}/columns/position")
-def move_column_position(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def move_column_position(project_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         column_id = _as_int(payload.get("column_id"))
         position = max(1, _as_int(payload.get("position"), 1))
         if column_id <= 0:
-            return _error_payload("调整列顺序缺少 column_id", "missing column_id")
+            return _error_payload("Reordering a column requires column_id", "missing column_id")
         ok = _call(
             "changeColumnPosition",
             {"project_id": project_id, "column_id": column_id, "position": position},
         )
         if not ok:
-            return _error_payload("调整列顺序失败", "Kanboard changeColumnPosition returned false")
+            return _error_payload("Failed to reorder column", "Kanboard changeColumnPosition returned false")
         _reset_cache()
         return {"ok": True, "id": column_id, "position": position}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("调整列顺序失败", exc)
+        return _error_payload("Failed to reorder column", exc)
 
 
-@router.delete("/column/{column_id}")
 def delete_column(column_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeColumn", {"column_id": column_id})
         if not ok:
-            return _error_payload("删除列失败（请先清空该列任务）", "Kanboard removeColumn returned false")
+            return _error_payload(
+                "Failed to delete column (ensure it contains no tasks)",
+                "Kanboard removeColumn returned false",
+            )
         _reset_cache()
         return {"ok": True, "id": column_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除列失败", exc)
+        return _error_payload("Failed to delete column", exc)
 
 
-@router.post("/project/{project_id}/swimlanes")
-def create_swimlane(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_swimlane(project_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         name = str(payload.get("name") or "").strip()
         if not name:
-            return _error_payload("泳道名称不能为空", "missing name")
+            return _error_payload("Swimlane name cannot be empty", "missing name")
         params: Dict[str, Any] = {
             "project_id": project_id,
             "name": name,
@@ -2211,22 +2217,22 @@ def create_swimlane(project_id: int, payload: Dict[str, Any] = Body(default={}))
         }
         created = _call("addSwimlane", params)
         if not created:
-            return _error_payload("新增泳道失败", "Kanboard addSwimlane returned false")
+            return _error_payload("Failed to add swimlane", "Kanboard addSwimlane returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("新增泳道失败", exc)
+        return _error_payload("Failed to add swimlane", exc)
 
 
-@router.patch("/swimlane/{swimlane_id}")
-def update_swimlane(swimlane_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_swimlane(swimlane_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         project_id = _as_int(payload.get("project_id"))
         name = str(payload.get("name") or "").strip()
         if project_id <= 0 or not name:
-            return _error_payload("更新泳道缺少 project_id 或名称", "missing project_id/name")
+            return _error_payload("Updating a swimlane requires project_id and name", "missing project_id/name")
         params: Dict[str, Any] = {
             "project_id": project_id,
             "swimlane_id": swimlane_id,
@@ -2235,72 +2241,74 @@ def update_swimlane(swimlane_id: int, payload: Dict[str, Any] = Body(default={})
         }
         ok = _call("updateSwimlane", params)
         if not ok:
-            return _error_payload("更新泳道失败", "Kanboard updateSwimlane returned false")
+            return _error_payload("Failed to update swimlane", "Kanboard updateSwimlane returned false")
         _reset_cache()
         return {"ok": True, "id": swimlane_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新泳道失败", exc)
+        return _error_payload("Failed to update swimlane", exc)
 
 
-@router.post("/project/{project_id}/swimlanes/position")
-def move_swimlane_position(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def move_swimlane_position(project_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         swimlane_id = _as_int(payload.get("swimlane_id"))
         position = max(1, _as_int(payload.get("position"), 1))
         if swimlane_id <= 0:
-            return _error_payload("调整泳道顺序缺少 swimlane_id", "missing swimlane_id")
+            return _error_payload("Reordering a swimlane requires swimlane_id", "missing swimlane_id")
         ok = _call(
             "changeSwimlanePosition",
             {"project_id": project_id, "swimlane_id": swimlane_id, "position": position},
         )
         if not ok:
-            return _error_payload("调整泳道顺序失败", "Kanboard changeSwimlanePosition returned false")
+            return _error_payload("Failed to reorder swimlane", "Kanboard changeSwimlanePosition returned false")
         _reset_cache()
         return {"ok": True, "id": swimlane_id, "position": position}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("调整泳道顺序失败", exc)
+        return _error_payload("Failed to reorder swimlane", exc)
 
 
-@router.post("/project/{project_id}/swimlane/{swimlane_id}/toggle")
-def toggle_swimlane(project_id: int, swimlane_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def toggle_swimlane(project_id: int, swimlane_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         enabled = bool(payload.get("enabled"))
         method = "enableSwimlane" if enabled else "disableSwimlane"
         ok = _call(method, {"project_id": project_id, "swimlane_id": swimlane_id})
         if not ok:
-            return _error_payload("切换泳道状态失败", f"Kanboard {method} returned false")
+            return _error_payload("Failed to toggle swimlane", f"Kanboard {method} returned false")
         _reset_cache()
         return {"ok": True, "id": swimlane_id, "is_active": enabled}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("切换泳道状态失败", exc)
+        return _error_payload("Failed to toggle swimlane", exc)
 
 
-@router.delete("/project/{project_id}/swimlane/{swimlane_id}")
 def delete_swimlane(project_id: int, swimlane_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeSwimlane", {"project_id": project_id, "swimlane_id": swimlane_id})
         if not ok:
-            return _error_payload("删除泳道失败（请先清空泳道内任务）", "Kanboard removeSwimlane returned false")
+            return _error_payload(
+                "Failed to delete swimlane (ensure it contains no tasks)",
+                "Kanboard removeSwimlane returned false",
+            )
         _reset_cache()
         return {"ok": True, "id": swimlane_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除泳道失败", exc)
+        return _error_payload("Failed to delete swimlane", exc)
 
 
-@router.post("/project/{project_id}/categories")
-def create_category(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def create_category(project_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         name = str(payload.get("name") or "").strip()
         if not name:
-            return _error_payload("分类名称不能为空", "missing name")
+            return _error_payload("Category name cannot be empty", "missing name")
         params: Dict[str, Any] = {"project_id": project_id, "name": name}
         if payload.get("description") is not None:
             params["description"] = str(payload.get("description") or "")
@@ -2308,21 +2316,21 @@ def create_category(project_id: int, payload: Dict[str, Any] = Body(default={}))
             params["color_id"] = str(payload["color_id"])
         created = _call("createCategory", params)
         if not created:
-            return _error_payload("新增分类失败", "Kanboard createCategory returned false")
+            return _error_payload("Failed to add category", "Kanboard createCategory returned false")
         _reset_cache()
         return {"ok": True, "id": _as_int(created)}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("新增分类失败", exc)
+        return _error_payload("Failed to add category", exc)
 
 
-@router.patch("/category/{category_id}")
-def update_category(category_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+def update_category(category_id: int, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
     try:
         name = str(payload.get("name") or "").strip()
         if not name:
-            return _error_payload("分类名称不能为空", "missing name")
+            return _error_payload("Category name cannot be empty", "missing name")
         params: Dict[str, Any] = {"id": category_id, "name": name}
         if payload.get("description") is not None:
             params["description"] = str(payload.get("description") or "")
@@ -2330,24 +2338,328 @@ def update_category(category_id: int, payload: Dict[str, Any] = Body(default={})
             params["color_id"] = str(payload.get("color_id") or "")
         ok = _call("updateCategory", params)
         if not ok:
-            return _error_payload("更新分类失败", "Kanboard updateCategory returned false")
+            return _error_payload("Failed to update category", "Kanboard updateCategory returned false")
         _reset_cache()
         return {"ok": True, "id": category_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("更新分类失败", exc)
+        return _error_payload("Failed to update category", exc)
 
 
-@router.delete("/category/{category_id}")
 def delete_category(category_id: int) -> Dict[str, Any]:
     try:
         ok = _call("removeCategory", {"category_id": category_id})
         if not ok:
-            return _error_payload("删除分类失败", "Kanboard removeCategory returned false")
+            return _error_payload("Failed to delete category", "Kanboard removeCategory returned false")
         _reset_cache()
         return {"ok": True, "id": category_id}
     except KanboardError as exc:
-        return _fold(exc, "Kanboard 未连接")
+        return _fold(exc, "Kanboard is not connected")
     except Exception as exc:
-        return _error_payload("删除分类失败", exc)
+        return _error_payload("Failed to delete category", exc)
+
+
+# ---------------------------------------------------------------------------
+# Hermes DashboardBackend: profile-scoped secrets + Desktop-only write guard
+# ---------------------------------------------------------------------------
+
+
+def _secret_from_services(own_services: Any, name: str) -> str:
+    try:
+        value = own_services.secrets.get(name)
+        return str(value).strip() if value else ""
+    except Exception:
+        return ""
+
+
+@contextlib.contextmanager
+def _scoped_from_services(dashboard_services: Any) -> Iterator[None]:
+    """Resolve ``dashboard_services.services`` inside a request handler so every
+    HTTP route reads credentials strictly from the requesting profile's secrets."""
+    own = dashboard_services.services
+    with use_scoped_env(
+        url=_secret_from_services(own, "KANBOARD_URL"),
+        token=_secret_from_services(own, "KANBOARD_API_TOKEN"),
+        user_id=_secret_from_services(own, "KANBOARD_USER_ID"),
+    ):
+        yield
+
+
+def _require_desktop_write(request: Request) -> None:
+    """Enforce that mutating routes only run for authorized Hermes Desktop callers.
+
+    * In-process mode: requires the gateway-verified ``request.state.native_http_principal``
+      stamped by ``authenticate_native_http`` after redeeming ``X-Hermes-Gateway-Ticket``.
+    * Hosted plugin-host mode (``plugins.isolation: host``): the plugin host forwards
+      Hermes's server-side admission decision as ``request.state.hosted_http_authenticated``
+      (never derived from client headers). Because browser requests from the read-only
+      Web Dashboard always carry browser-enforced ``Origin`` / ``Sec-Fetch-*`` / ``Cookie``
+      headers while Hermes Desktop's native bridge does not, browser-originated writes
+      are rejected with HTTP 403 even for authenticated Web Dashboard sessions.
+    * Never trusts any client-supplied custom header claiming to be Desktop.
+    """
+    native = getattr(request.state, "native_http_principal", None)
+    hosted_auth = getattr(request.state, "hosted_http_authenticated", None) is True
+
+    if not native and not hosted_auth:
+        raise HTTPException(
+            status_code=403,
+            detail="Write operations require an authorized Hermes Desktop session. The Web Dashboard is read-only.",
+        )
+
+    has_browser_origin = bool(request.headers.get("origin"))
+    has_fetch_metadata = any(
+        request.headers.get(h)
+        for h in ("sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest")
+    )
+    has_cookie = bool(request.headers.get("cookie"))
+    if has_browser_origin or has_fetch_metadata or has_cookie:
+        raise HTTPException(
+            status_code=403,
+            detail="Write operations are disabled on the read-only Web Dashboard; use Hermes Desktop instead.",
+        )
+
+
+class KanboardDashboardBackend:
+    """Hermes ``DashboardBackend`` exporting read-only Web routes and Desktop-guarded writes."""
+
+    def build_router(self, services: Any) -> "APIRouter":
+        routes = APIRouter()
+        write_deps = [Depends(_require_desktop_write)]
+
+        # ── Read-only routes (Web Dashboard + Desktop) ───────────────────────
+
+        @routes.get("/health")
+        def _health() -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return health()
+
+        @routes.get("/board")
+        def _board(refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return board(refresh=refresh)
+
+        @routes.get("/board/{project_id}")
+        def _project_board(project_id: int, refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return project_board(project_id, refresh=refresh)
+
+        @routes.get("/project/{project_id}")
+        def _project(project_id: int, refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return project(project_id, refresh=refresh)
+
+        @routes.get("/task/{task_id}")
+        def _task(task_id: int, refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return task(task_id, refresh=refresh)
+
+        @routes.get("/search")
+        def _search_all(q: str = "status:open", project_id: int = 0, refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return search_all_tasks(q=q, project_id=project_id, refresh=refresh)
+
+        @routes.get("/board/{project_id}/search")
+        def _search_project(project_id: int, q: str = "status:open", refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return search_project_tasks(project_id, q=q, refresh=refresh)
+
+        @routes.get("/file/{file_id}")
+        def _download_file(file_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return download_task_file(file_id)
+
+        @routes.get("/project/{project_id}/settings")
+        def _project_settings(project_id: int, refresh: bool = False) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return project_settings(project_id, refresh=refresh)
+
+        # ── Desktop-only mutating routes (HTTP 403 from Web / unauthenticated) ─
+
+        @routes.post("/tasks", dependencies=write_deps)
+        def _create_task(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_task(payload)
+
+        @routes.patch("/task/{task_id}", dependencies=write_deps)
+        def _update_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_task(task_id, payload)
+
+        @routes.post("/task/{task_id}/move", dependencies=write_deps)
+        def _move_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return move_task(task_id, payload)
+
+        @routes.post("/task/{task_id}/close", dependencies=write_deps)
+        def _close_task(task_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return close_task(task_id)
+
+        @routes.post("/task/{task_id}/open", dependencies=write_deps)
+        def _open_task(task_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return open_task(task_id)
+
+        @routes.delete("/task/{task_id}", dependencies=write_deps)
+        def _delete_task(task_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_task(task_id)
+
+        @routes.post("/task/{task_id}/comments", dependencies=write_deps)
+        def _create_comment(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_comment(task_id, payload)
+
+        @routes.patch("/comment/{comment_id}", dependencies=write_deps)
+        def _update_comment(comment_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_comment(comment_id, payload)
+
+        @routes.delete("/comment/{comment_id}", dependencies=write_deps)
+        def _delete_comment(comment_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_comment(comment_id)
+
+        @routes.post("/task/{task_id}/subtasks", dependencies=write_deps)
+        def _create_subtask(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_subtask(task_id, payload)
+
+        @routes.patch("/subtask/{subtask_id}", dependencies=write_deps)
+        def _update_subtask(subtask_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_subtask(subtask_id, payload)
+
+        @routes.delete("/subtask/{subtask_id}", dependencies=write_deps)
+        def _delete_subtask(subtask_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_subtask(subtask_id)
+
+        @routes.put("/task/{task_id}/tags", dependencies=write_deps)
+        def _set_task_tags(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return set_task_tags(task_id, payload)
+
+        @routes.post("/task/{task_id}/files", dependencies=write_deps)
+        def _upload_task_file(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return upload_task_file(task_id, payload)
+
+        @routes.delete("/file/{file_id}", dependencies=write_deps)
+        def _delete_task_file(file_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_task_file(file_id)
+
+        @routes.post("/task/{task_id}/links", dependencies=write_deps)
+        def _create_task_link(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_task_link(task_id, payload)
+
+        @routes.delete("/task-link/{task_link_id}", dependencies=write_deps)
+        def _delete_task_link(task_link_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_task_link(task_link_id)
+
+        @routes.post("/task/{task_id}/external-links", dependencies=write_deps)
+        def _create_external_link(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_external_link(task_id, payload)
+
+        @routes.delete("/task/{task_id}/external-link/{link_id}", dependencies=write_deps)
+        def _delete_external_link(task_id: int, link_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_external_link(task_id, link_id)
+
+        @routes.post("/task/{task_id}/duplicate", dependencies=write_deps)
+        def _duplicate_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return duplicate_task(task_id, payload)
+
+        @routes.post("/task/{task_id}/move-project", dependencies=write_deps)
+        def _move_task_to_project(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return move_task_to_project(task_id, payload)
+
+        @routes.post("/projects", dependencies=write_deps)
+        def _create_project(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_project(payload)
+
+        @routes.patch("/project/{project_id}", dependencies=write_deps)
+        def _update_project(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_project(project_id, payload)
+
+        @routes.delete("/project/{project_id}", dependencies=write_deps)
+        def _delete_project(project_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_project(project_id)
+
+        @routes.post("/project/{project_id}/columns", dependencies=write_deps)
+        def _create_column(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_column(project_id, payload)
+
+        @routes.patch("/column/{column_id}", dependencies=write_deps)
+        def _update_column(column_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_column(column_id, payload)
+
+        @routes.post("/project/{project_id}/columns/position", dependencies=write_deps)
+        def _move_column_position(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return move_column_position(project_id, payload)
+
+        @routes.delete("/column/{column_id}", dependencies=write_deps)
+        def _delete_column(column_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_column(column_id)
+
+        @routes.post("/project/{project_id}/swimlanes", dependencies=write_deps)
+        def _create_swimlane(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_swimlane(project_id, payload)
+
+        @routes.patch("/swimlane/{swimlane_id}", dependencies=write_deps)
+        def _update_swimlane(swimlane_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_swimlane(swimlane_id, payload)
+
+        @routes.post("/project/{project_id}/swimlanes/position", dependencies=write_deps)
+        def _move_swimlane_position(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return move_swimlane_position(project_id, payload)
+
+        @routes.post("/project/{project_id}/swimlane/{swimlane_id}/toggle", dependencies=write_deps)
+        def _toggle_swimlane(
+            project_id: int, swimlane_id: int, payload: Dict[str, Any] = Body(default={})
+        ) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return toggle_swimlane(project_id, swimlane_id, payload)
+
+        @routes.delete("/project/{project_id}/swimlane/{swimlane_id}", dependencies=write_deps)
+        def _delete_swimlane(project_id: int, swimlane_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_swimlane(project_id, swimlane_id)
+
+        @routes.post("/project/{project_id}/categories", dependencies=write_deps)
+        def _create_category(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return create_category(project_id, payload)
+
+        @routes.patch("/category/{category_id}", dependencies=write_deps)
+        def _update_category(category_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return update_category(category_id, payload)
+
+        @routes.delete("/category/{category_id}", dependencies=write_deps)
+        def _delete_category(category_id: int) -> Dict[str, Any]:
+            with _scoped_from_services(services):
+                return delete_category(category_id)
+
+        return routes
+
+
+dashboard_backend = KanboardDashboardBackend()
