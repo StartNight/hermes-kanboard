@@ -86,105 +86,160 @@ def test_http_routes_isolate_profiles_and_never_fallback_to_os_environ(monkeypat
     assert all(url != "http://poison.invalid:9999" and tok != "poison-env-token" for _, url, tok in seen)
 
 
-def test_web_and_anonymous_writes_are_rejected_with_403(monkeypatch, api):
-    """Mutating routes must reject anonymous requests, custom-header spoofing, and browser Web Dashboard requests."""
+def test_desktop_writes_work_over_remote_token_or_non_native_gateway(monkeypatch, api):
+    """Mutating routes must allow Desktop edits through remote token/sign-in gateways (no native_http_principal required)."""
     rpc_calls: List[str] = []
 
     def fake_call(method: str, params: Dict[str, Any] | None = None, timeout: float = 8.0) -> Any:
         rpc_calls.append(method)
-        if method == "getVersion":
-            return "v1.2.58"
-        if method == "createTask":
+        if method in ("createTask", "createProject"):
             return 101
         return True
 
     monkeypatch.setattr(api, "_call", fake_call)
     services = FakeDashboardServices()
 
-    # 1. Anonymous / unauthenticated client (no native_http_principal, no hosted_http_authenticated)
-    anon_client = TestClient(make_test_app(api, services, prefix=PREFIX))
-    assert anon_client.get(PREFIX + "/health").json()["ok"] is True
+    # Remote gateway (bearer/session token or sign-in) has neither native_http_principal
+    # nor local-only socket peer; writes must still succeed once Hermes's route auth passes.
+    remote_client = TestClient(make_test_app(api, services, prefix=PREFIX))
 
-    for method, path, body in (
-        ("POST", "/tasks", {"project_id": 1, "title": "Hack"}),
-        ("PATCH", "/task/1", {"title": "Hack"}),
-        ("DELETE", "/task/1", None),
-        ("POST", "/projects", {"name": "Hack"}),
-        ("PUT", "/task/1/tags", {"project_id": 1, "tags": ["x"]}),
+    assert remote_client.post(
+        PREFIX + "/tasks",
+        json={"project_id": 1, "title": "Remote task"},
+        headers={"Authorization": "Bearer test-token"},
+    ).json() == {"ok": True, "id": 101}
+
+    assert remote_client.patch(
+        PREFIX + "/task/101",
+        json={"title": "Updated over remote gateway"},
+        headers={"Origin": "https://hermes.remote.invalid", "Cookie": "hermes_session=remote"},
+    ).json() == {"ok": True, "id": 101}
+
+    assert remote_client.delete(PREFIX + "/task/101").json() == {"ok": True, "id": 101}
+    assert remote_client.post(PREFIX + "/projects", json={"name": "Remote Proj"}).json() == {"ok": True, "id": 101}
+    assert remote_client.put(
+        PREFIX + "/task/101/tags",
+        json={"project_id": 1, "tags": ["remote"]},
+    ).json() == {"ok": True, "id": 101, "tags": ["remote"]}
+
+    assert rpc_calls == ["createTask", "updateTask", "removeTask", "createProject", "setTaskTags"]
+
+
+def test_web_dashboard_ui_is_strictly_read_only():
+    """dashboard/dist/index.js must keep the Web Dashboard UI read-only (GET-only, no mutation methods)."""
+    source = (ROOT / "dashboard" / "dist" / "index.js").read_text(encoding="utf-8")
+    assert not re.search(r"""method\s*:\s*["'](POST|PATCH|PUT|DELETE)["']""", source, re.IGNORECASE)
+    assert "Read-only" in source
+
+
+def test_subtask_delete_hook_requests_scoped_approval():
+    """Deleting a subtask via kanboard_manage_subtask must return a subtask-scoped RequestApproval."""
+    import importlib
+    import types
+    from hermes_sdk.hooks import RequestApproval
+
+    kt = importlib.import_module("kanboard_tools")
+    root_pkg = importlib.import_module("__init__")
+
+    # Root plugin includes the pre_tool_call hook from kanboard_tools
+    subs = getattr(root_pkg.plugin, "subscriptions", None) or getattr(root_pkg.plugin, "_subscriptions", ())
+    assert any(getattr(s.hook, "name", "") == "pre_tool_call" for s in subs)
+
+    hook_fn = kt._require_approval_for_subtask_delete
+
+    # 1. Deleting subtask #42 on task #7 -> RequestApproval with clear English message & subtask-scoped rule_key
+    ev_del = types.SimpleNamespace(
+        tool_name="kanboard_manage_subtask",
+        args={"action": "delete", "task_id": 7, "subtask_id": 42},
+    )
+    decision = hook_fn(None, ev_del)
+    assert isinstance(decision, RequestApproval)
+    assert decision.message and "#42" in decision.message and "#7" in decision.message
+    assert not re.search(r"[\u4e00-\u9fff]", decision.message)
+    assert decision.rule_key == "kanboard_manage_subtask:delete:7:42"
+
+    # 2. A different subtask produces a distinct rule_key so an "always" grant on #42 never covers #43
+    ev_del_other = types.SimpleNamespace(
+        tool_name="kanboard_manage_subtask",
+        args={"action": "delete", "task_id": 7, "subtask_id": 43},
+    )
+    decision_other = hook_fn(None, ev_del_other)
+    assert isinstance(decision_other, RequestApproval)
+    assert decision_other.rule_key == "kanboard_manage_subtask:delete:7:43"
+    assert decision_other.rule_key != decision.rule_key
+
+    # 3. Delete with only subtask_id (task_id omitted) still requires scoped approval
+    ev_del_only_sid = types.SimpleNamespace(
+        tool_name="kanboard_manage_subtask",
+        args={"action": "delete", "subtask_id": 99},
+    )
+    decision_sid = hook_fn(None, ev_del_only_sid)
+    assert isinstance(decision_sid, RequestApproval)
+    assert "#99" in (decision_sid.message or "")
+    assert decision_sid.rule_key == "kanboard_manage_subtask:delete:99"
+
+    # 4. Non-delete actions and other Kanboard tools return None (no approval prompt)
+    for tool_name, args in (
+        ("kanboard_manage_subtask", {"action": "create", "task_id": 7, "title": "New"}),
+        ("kanboard_manage_subtask", {"action": "update", "task_id": 7, "subtask_id": 42, "status": 2}),
+        ("kanboard_create_task", {"project_id": 1, "title": "Task"}),
+        ("kanboard_overview", {}),
     ):
-        resp = anon_client.request(
-            method,
-            PREFIX + path,
-            json=body,
-            # Custom header spoofing must never grant write access.
-            headers={"X-Hermes-Desktop": "1", "X-Client-Surface": "desktop"},
-        )
-        assert resp.status_code == 403, f"{method} {path} should be 403 for anonymous caller"
-        assert "read-only" in resp.json()["detail"].lower()
+        ev = types.SimpleNamespace(tool_name=tool_name, args=args)
+        assert hook_fn(None, ev) is None
 
-    # 2. Browser Web Dashboard client — even when hosted_http_authenticated is True,
-    #    browser-enforced Origin / Sec-Fetch-* / Cookie headers must block writes!
-    web_client = TestClient(
-        make_test_app(api, services, prefix=PREFIX, hosted_authenticated=True)
+
+def test_denied_approval_prevents_delete_subtask_rpc(monkeypatch, api):
+    """When the approval gate denies the RequestApproval returned by pre_tool_call, removeSubtask RPC must never fire."""
+    import importlib
+    import types
+    from hermes_sdk.hooks import RequestApproval
+
+    kt = importlib.import_module("kanboard_tools")
+    rpc_calls: List[tuple[str, Any]] = []
+
+    def spy_call(method: str, params=None, timeout=8.0):
+        rpc_calls.append((method, params))
+        return True
+
+    monkeypatch.setattr(kt.api, "_call", spy_call)
+
+    class _FakeSecrets:
+        def get(self, name: str):
+            return {"KANBOARD_URL": "http://kanboard.invalid:8080", "KANBOARD_API_TOKEN": "tok"}.get(name)
+
+    fake_ctx = types.SimpleNamespace(services=types.SimpleNamespace(secrets=_FakeSecrets()))
+
+    def invoke_with_host_approval_gate(tool_name: str, args: Dict[str, Any], *, approved: bool):
+        event = types.SimpleNamespace(tool_name=tool_name, args=args)
+        decision = kt._require_approval_for_subtask_delete(fake_ctx, event)
+        if isinstance(decision, RequestApproval) and not approved:
+            return f"BLOCKED: {decision.message}"
+        return kt.kanboard_manage_subtask(fake_ctx, **args)
+
+    # Denied -> blocked before tool runs; zero RPC calls
+    denied_out = invoke_with_host_approval_gate(
+        "kanboard_manage_subtask",
+        {"action": "delete", "task_id": 7, "subtask_id": 42},
+        approved=False,
     )
-    # Read route works cleanly with browser Origin
-    assert web_client.get(PREFIX + "/health", headers={"Origin": "http://localhost:9119"}).json()["ok"] is True
+    assert denied_out.startswith("BLOCKED:")
+    assert rpc_calls == []
 
-    for browser_headers in (
-        {"Origin": "http://localhost:9119"},
-        {"Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"},
-        {"Cookie": "hermes_session=abc"},
-    ):
-        resp = web_client.post(
-            PREFIX + "/tasks",
-            json={"project_id": 1, "title": "From Web"},
-            headers=browser_headers,
-        )
-        assert resp.status_code == 403
-        assert "web dashboard" in resp.json()["detail"].lower()
-
-    # Zero mutating RPC calls should have executed
-    assert rpc_calls == ["getVersion", "getVersion"]
-
-
-def test_authorized_desktop_writes_succeed_in_both_in_process_and_hosted_modes(monkeypatch, api):
-    """Authorized Desktop callers succeed under native_http_principal and hosted_http_authenticated."""
-    monkeypatch.setattr(api, "_call", lambda method, params=None, timeout=8.0: 55 if method == "createTask" else True)
-    services = FakeDashboardServices()
-
-    # Mode 1: In-process with native_http_principal (no Origin / Sec-Fetch-* / Cookie)
-    desktop_native = TestClient(
-        make_test_app(
-            api,
-            services,
-            prefix=PREFIX,
-            desktop_principal={"purpose": "native-http", "profile_id": "default"},
-        )
+    # Approved -> proceeds to removeSubtask RPC
+    approved_out = invoke_with_host_approval_gate(
+        "kanboard_manage_subtask",
+        {"action": "delete", "task_id": 7, "subtask_id": 42},
+        approved=True,
     )
-    res1 = desktop_native.post(PREFIX + "/tasks", json={"project_id": 1, "title": "Desktop task"})
-    assert res1.status_code == 200
-    assert res1.json() == {"ok": True, "id": 55}
-
-    # Mode 2: Hosted plugin-host with hosted_http_authenticated=True (no browser headers)
-    desktop_hosted = TestClient(
-        make_test_app(api, services, prefix=PREFIX, hosted_authenticated=True)
-    )
-    res2 = desktop_hosted.post(PREFIX + "/tasks", json={"project_id": 1, "title": "Hosted Desktop task"})
-    assert res2.status_code == 200
-    assert res2.json() == {"ok": True, "id": 55}
+    assert '"ok": true' in approved_out
+    assert rpc_calls == [("removeSubtask", {"subtask_id": 42})]
 
 
 def test_backend_errors_default_to_english(monkeypatch, api):
     """Backend error strings must be English by default (zero CJK characters)."""
     services = FakeDashboardServices({})
-    client = TestClient(
-        make_test_app(
-            api,
-            services,
-            prefix=PREFIX,
-            desktop_principal={"purpose": "native-http", "profile_id": "default"},
-        )
-    )
+    client = TestClient(make_test_app(api, services, prefix=PREFIX))
     cjk = re.compile(r"[\u4e00-\u9fff]")
 
     for resp in (
@@ -196,12 +251,6 @@ def test_backend_errors_default_to_english(monkeypatch, api):
         payload = resp.json()
         assert payload["ok"] is False
         assert not cjk.search(payload.get("error", "")), f"Non-English error: {payload}"
-
-    # 403 detail is also English
-    anon = TestClient(make_test_app(api, services, prefix=PREFIX))
-    denied = anon.post(PREFIX + "/tasks", json={"project_id": 1, "title": "x"})
-    assert denied.status_code == 403
-    assert not cjk.search(denied.json().get("detail", ""))
 
 
 def test_web_dashboard_bundle_defaults_to_english_and_switches_on_zh():

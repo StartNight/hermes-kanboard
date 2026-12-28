@@ -1,8 +1,8 @@
 """Kanboard plugin backend — mounted at /api/plugins/kanboard/.
 
-Interactive Kanboard backend for Hermes Desktop (read/write) and the Hermes Web
-Dashboard (strictly read-only). Communicates directly with the Kanboard JSON-RPC
-endpoint (``jsonrpc.php``).
+Interactive Kanboard backend for Hermes Desktop (read/write across local and
+token/sign-in remote gateways) and the Hermes Web Dashboard (read-only UI).
+Communicates directly with the Kanboard JSON-RPC endpoint (``jsonrpc.php``).
 
 Architecture & security guarantees:
 
@@ -15,9 +15,9 @@ Architecture & security guarantees:
   process-wide ``urllib.request.install_opener``) that refreshes whenever proxy
   settings change and refuses all HTTP 3xx redirects (including off-origin
   redirects) so Basic credentials are never forwarded to another origin.
-* All mutating routes (``POST``, ``PATCH``, ``PUT``, ``DELETE``) enforce
-  ``_require_desktop_write`` so the Web Dashboard stays strictly read-only and
-  anonymous callers receive HTTP 403.
+* The Web Dashboard frontend (``dashboard/dist/index.js``) is a read-only UI
+  (``GET``-only); mutating endpoints remain available to Hermes Desktop over
+  both local and token/sign-in remote gateways under Hermes's route auth.
 * Standard library only (``urllib.request``) — no third-party HTTP client.
 * Defaults to English for all labels and error messages.
 * 30 s TTL cache per profile scope (``?refresh=1`` bypasses it); error payloads
@@ -41,22 +41,12 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
-    from fastapi import APIRouter, Body, Depends, HTTPException, Request
+    from fastapi import APIRouter, Body
 except ImportError:  # pragma: no cover - only when imported outside the dashboard
     APIRouter = Any  # type: ignore[misc, assignment]
-    Request = Any  # type: ignore[misc, assignment]
 
     def Body(default: Any = None, **_kwargs: Any) -> Any:  # type: ignore[misc]
         return default
-
-    def Depends(dependency: Any = None, **_kwargs: Any) -> Any:  # type: ignore[misc]
-        return dependency
-
-    class HTTPException(Exception):  # type: ignore[no-redef]
-        def __init__(self, status_code: int, detail: Any = None) -> None:
-            super().__init__(str(detail or status_code))
-            self.status_code = status_code
-            self.detail = detail
 
 CACHE_TTL = 30.0
 RPC_TIMEOUT = 8.0
@@ -2361,7 +2351,7 @@ def delete_category(category_id: int) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Hermes DashboardBackend: profile-scoped secrets + Desktop-only write guard
+# Hermes DashboardBackend: profile-scoped secrets per request
 # ---------------------------------------------------------------------------
 
 
@@ -2386,49 +2376,13 @@ def _scoped_from_services(dashboard_services: Any) -> Iterator[None]:
         yield
 
 
-def _require_desktop_write(request: Request) -> None:
-    """Enforce that mutating routes only run for authorized Hermes Desktop callers.
-
-    * In-process mode: requires the gateway-verified ``request.state.native_http_principal``
-      stamped by ``authenticate_native_http`` after redeeming ``X-Hermes-Gateway-Ticket``.
-    * Hosted plugin-host mode (``plugins.isolation: host``): the plugin host forwards
-      Hermes's server-side admission decision as ``request.state.hosted_http_authenticated``
-      (never derived from client headers). Because browser requests from the read-only
-      Web Dashboard always carry browser-enforced ``Origin`` / ``Sec-Fetch-*`` / ``Cookie``
-      headers while Hermes Desktop's native bridge does not, browser-originated writes
-      are rejected with HTTP 403 even for authenticated Web Dashboard sessions.
-    * Never trusts any client-supplied custom header claiming to be Desktop.
-    """
-    native = getattr(request.state, "native_http_principal", None)
-    hosted_auth = getattr(request.state, "hosted_http_authenticated", None) is True
-
-    if not native and not hosted_auth:
-        raise HTTPException(
-            status_code=403,
-            detail="Write operations require an authorized Hermes Desktop session. The Web Dashboard is read-only.",
-        )
-
-    has_browser_origin = bool(request.headers.get("origin"))
-    has_fetch_metadata = any(
-        request.headers.get(h)
-        for h in ("sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest")
-    )
-    has_cookie = bool(request.headers.get("cookie"))
-    if has_browser_origin or has_fetch_metadata or has_cookie:
-        raise HTTPException(
-            status_code=403,
-            detail="Write operations are disabled on the read-only Web Dashboard; use Hermes Desktop instead.",
-        )
-
-
 class KanboardDashboardBackend:
-    """Hermes ``DashboardBackend`` exporting read-only Web routes and Desktop-guarded writes."""
+    """Hermes ``DashboardBackend`` binding profile-scoped secrets on every request."""
 
     def build_router(self, services: Any) -> "APIRouter":
         routes = APIRouter()
-        write_deps = [Depends(_require_desktop_write)]
 
-        # ── Read-only routes (Web Dashboard + Desktop) ───────────────────────
+        # ── Read routes (used by both Web Dashboard UI and Desktop) ──────────
 
         @routes.get("/health")
         def _health() -> Dict[str, Any]:
@@ -2475,186 +2429,186 @@ class KanboardDashboardBackend:
             with _scoped_from_services(services):
                 return project_settings(project_id, refresh=refresh)
 
-        # ── Desktop-only mutating routes (HTTP 403 from Web / unauthenticated) ─
+        # ── Mutating routes (Desktop UI over local or token/sign-in remote gateways) ─
 
-        @routes.post("/tasks", dependencies=write_deps)
+        @routes.post("/tasks")
         def _create_task(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_task(payload)
 
-        @routes.patch("/task/{task_id}", dependencies=write_deps)
+        @routes.patch("/task/{task_id}")
         def _update_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_task(task_id, payload)
 
-        @routes.post("/task/{task_id}/move", dependencies=write_deps)
+        @routes.post("/task/{task_id}/move")
         def _move_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return move_task(task_id, payload)
 
-        @routes.post("/task/{task_id}/close", dependencies=write_deps)
+        @routes.post("/task/{task_id}/close")
         def _close_task(task_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return close_task(task_id)
 
-        @routes.post("/task/{task_id}/open", dependencies=write_deps)
+        @routes.post("/task/{task_id}/open")
         def _open_task(task_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return open_task(task_id)
 
-        @routes.delete("/task/{task_id}", dependencies=write_deps)
+        @routes.delete("/task/{task_id}")
         def _delete_task(task_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_task(task_id)
 
-        @routes.post("/task/{task_id}/comments", dependencies=write_deps)
+        @routes.post("/task/{task_id}/comments")
         def _create_comment(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_comment(task_id, payload)
 
-        @routes.patch("/comment/{comment_id}", dependencies=write_deps)
+        @routes.patch("/comment/{comment_id}")
         def _update_comment(comment_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_comment(comment_id, payload)
 
-        @routes.delete("/comment/{comment_id}", dependencies=write_deps)
+        @routes.delete("/comment/{comment_id}")
         def _delete_comment(comment_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_comment(comment_id)
 
-        @routes.post("/task/{task_id}/subtasks", dependencies=write_deps)
+        @routes.post("/task/{task_id}/subtasks")
         def _create_subtask(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_subtask(task_id, payload)
 
-        @routes.patch("/subtask/{subtask_id}", dependencies=write_deps)
+        @routes.patch("/subtask/{subtask_id}")
         def _update_subtask(subtask_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_subtask(subtask_id, payload)
 
-        @routes.delete("/subtask/{subtask_id}", dependencies=write_deps)
+        @routes.delete("/subtask/{subtask_id}")
         def _delete_subtask(subtask_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_subtask(subtask_id)
 
-        @routes.put("/task/{task_id}/tags", dependencies=write_deps)
+        @routes.put("/task/{task_id}/tags")
         def _set_task_tags(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return set_task_tags(task_id, payload)
 
-        @routes.post("/task/{task_id}/files", dependencies=write_deps)
+        @routes.post("/task/{task_id}/files")
         def _upload_task_file(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return upload_task_file(task_id, payload)
 
-        @routes.delete("/file/{file_id}", dependencies=write_deps)
+        @routes.delete("/file/{file_id}")
         def _delete_task_file(file_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_task_file(file_id)
 
-        @routes.post("/task/{task_id}/links", dependencies=write_deps)
+        @routes.post("/task/{task_id}/links")
         def _create_task_link(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_task_link(task_id, payload)
 
-        @routes.delete("/task-link/{task_link_id}", dependencies=write_deps)
+        @routes.delete("/task-link/{task_link_id}")
         def _delete_task_link(task_link_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_task_link(task_link_id)
 
-        @routes.post("/task/{task_id}/external-links", dependencies=write_deps)
+        @routes.post("/task/{task_id}/external-links")
         def _create_external_link(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_external_link(task_id, payload)
 
-        @routes.delete("/task/{task_id}/external-link/{link_id}", dependencies=write_deps)
+        @routes.delete("/task/{task_id}/external-link/{link_id}")
         def _delete_external_link(task_id: int, link_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_external_link(task_id, link_id)
 
-        @routes.post("/task/{task_id}/duplicate", dependencies=write_deps)
+        @routes.post("/task/{task_id}/duplicate")
         def _duplicate_task(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return duplicate_task(task_id, payload)
 
-        @routes.post("/task/{task_id}/move-project", dependencies=write_deps)
+        @routes.post("/task/{task_id}/move-project")
         def _move_task_to_project(task_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return move_task_to_project(task_id, payload)
 
-        @routes.post("/projects", dependencies=write_deps)
+        @routes.post("/projects")
         def _create_project(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_project(payload)
 
-        @routes.patch("/project/{project_id}", dependencies=write_deps)
+        @routes.patch("/project/{project_id}")
         def _update_project(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_project(project_id, payload)
 
-        @routes.delete("/project/{project_id}", dependencies=write_deps)
+        @routes.delete("/project/{project_id}")
         def _delete_project(project_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_project(project_id)
 
-        @routes.post("/project/{project_id}/columns", dependencies=write_deps)
+        @routes.post("/project/{project_id}/columns")
         def _create_column(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_column(project_id, payload)
 
-        @routes.patch("/column/{column_id}", dependencies=write_deps)
+        @routes.patch("/column/{column_id}")
         def _update_column(column_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_column(column_id, payload)
 
-        @routes.post("/project/{project_id}/columns/position", dependencies=write_deps)
+        @routes.post("/project/{project_id}/columns/position")
         def _move_column_position(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return move_column_position(project_id, payload)
 
-        @routes.delete("/column/{column_id}", dependencies=write_deps)
+        @routes.delete("/column/{column_id}")
         def _delete_column(column_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_column(column_id)
 
-        @routes.post("/project/{project_id}/swimlanes", dependencies=write_deps)
+        @routes.post("/project/{project_id}/swimlanes")
         def _create_swimlane(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_swimlane(project_id, payload)
 
-        @routes.patch("/swimlane/{swimlane_id}", dependencies=write_deps)
+        @routes.patch("/swimlane/{swimlane_id}")
         def _update_swimlane(swimlane_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_swimlane(swimlane_id, payload)
 
-        @routes.post("/project/{project_id}/swimlanes/position", dependencies=write_deps)
+        @routes.post("/project/{project_id}/swimlanes/position")
         def _move_swimlane_position(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return move_swimlane_position(project_id, payload)
 
-        @routes.post("/project/{project_id}/swimlane/{swimlane_id}/toggle", dependencies=write_deps)
+        @routes.post("/project/{project_id}/swimlane/{swimlane_id}/toggle")
         def _toggle_swimlane(
             project_id: int, swimlane_id: int, payload: Dict[str, Any] = Body(default={})
         ) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return toggle_swimlane(project_id, swimlane_id, payload)
 
-        @routes.delete("/project/{project_id}/swimlane/{swimlane_id}", dependencies=write_deps)
+        @routes.delete("/project/{project_id}/swimlane/{swimlane_id}")
         def _delete_swimlane(project_id: int, swimlane_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_swimlane(project_id, swimlane_id)
 
-        @routes.post("/project/{project_id}/categories", dependencies=write_deps)
+        @routes.post("/project/{project_id}/categories")
         def _create_category(project_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return create_category(project_id, payload)
 
-        @routes.patch("/category/{category_id}", dependencies=write_deps)
+        @routes.patch("/category/{category_id}")
         def _update_category(category_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return update_category(category_id, payload)
 
-        @routes.delete("/category/{category_id}", dependencies=write_deps)
+        @routes.delete("/category/{category_id}")
         def _delete_category(category_id: int) -> Dict[str, Any]:
             with _scoped_from_services(services):
                 return delete_category(category_id)

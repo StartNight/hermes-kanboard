@@ -6,11 +6,13 @@ never from files or cross-agent environment leakage. Tool names match
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import json
 from typing import Any, Dict, Iterator, List, Literal, Optional
 
-from hermes_sdk import Plugin, Services, ToolCall
+from hermes_sdk import HookContext, Plugin, Services, ToolCall, tool
+from hermes_sdk.hooks import RequestApproval, ToolProposed
 
 if __package__:
     from .dashboard import plugin_api as api
@@ -365,3 +367,35 @@ def kanboard_manage_subtask(
                 return _json({"ok": False, "error": "subtask_id is required for delete"})
             return _json(api.delete_subtask(sid))
         return _json({"ok": False, "error": "action must be one of: create, update, delete"})
+
+
+@plugin.on(tool.before_call)
+def _require_approval_for_subtask_delete(
+    ctx: HookContext, event: ToolProposed
+) -> Optional[RequestApproval]:
+    """Require explicit Hermes user approval before deleting a Kanboard subtask."""
+    if getattr(event, "tool_name", None) != "kanboard_manage_subtask":
+        return None
+    raw_args = getattr(event, "args", None)
+    args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    action = str(args.get("action") or "").strip().lower()
+    if action != "delete":
+        return None
+    subtask_id = api._as_int(args.get("subtask_id"))
+    task_id = api._as_int(args.get("task_id"))
+    if subtask_id > 0 and task_id > 0:
+        message = (
+            f"Approve deleting Kanboard subtask #{subtask_id} on task #{task_id}? "
+            "This action cannot be undone."
+        )
+        rule_key = f"kanboard_manage_subtask:delete:{task_id}:{subtask_id}"
+    elif subtask_id > 0:
+        message = (
+            f"Approve deleting Kanboard subtask #{subtask_id}? "
+            "This action cannot be undone."
+        )
+        rule_key = f"kanboard_manage_subtask:delete:{subtask_id}"
+    else:
+        message = "Approve deleting a Kanboard subtask? This action cannot be undone."
+        rule_key = "kanboard_manage_subtask:delete:unspecified"
+    return RequestApproval(message=message, rule_key=rule_key)

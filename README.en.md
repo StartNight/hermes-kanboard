@@ -52,7 +52,7 @@ Declared via `provides_tools` in `plugin.yaml`, allowing Hermes Agents to read a
 | `kanboard_update_task` | Updates task fields, replaces tags, and/or closes or reopens the task. |
 | `kanboard_move_task` | Moves a task across columns, swimlanes, or positions, or moves it to another project via `target_project_id`. |
 | `kanboard_add_comment` | Posts a comment on a task. |
-| `kanboard_manage_subtask` | Creates, updates/toggles status (`0` todo, `1` in progress, `2` done), or deletes a subtask. |
+| `kanboard_manage_subtask` | Creates, updates/toggles status (`0` todo, `1` in progress, `2` done), or deletes a subtask (deleting requires explicit Hermes user approval via `pre_tool_call`). |
 
 ### 3. Architecture
 
@@ -129,7 +129,7 @@ Restart the Hermes Gateway (and Desktop app / Web Dashboard if running). **Kanbo
 All endpoints are mounted under `/api/plugins/kanboard/` through Hermes's `dashboard_backend` (`DashboardBackend` protocol) as synchronous `def` handlers so FastAPI executes blocking `urllib.request` calls in its worker threadpool without blocking the event loop.
 
 - **Per-request profile-scoped secrets:** Every HTTP handler resolves `services.services.secrets` inside the request for the active profile (`KANBOARD_URL`, `KANBOARD_API_TOKEN`, `KANBOARD_USER_ID`), propagates that scope to worker threads via `contextvars`, and never falls back to process-wide `os.environ`.
-- **Read-only Web vs Desktop writes:** The Web Dashboard tab is strictly read-only. Every mutating route (`POST`, `PATCH`, `PUT`, `DELETE`) enforces a server-side guard requiring an authorized Hermes Desktop session and rejecting browser-originated requests (`Origin`, `Sec-Fetch-*`, `Cookie`) with HTTP 403.
+- **Read-only Web UI & remote Desktop support:** The Web Dashboard tab (`dashboard/dist/index.js`) is a read-only UI (issues `GET` requests only with no mutation controls). The Hermes Desktop panel (`desktop/plugin.js`) supports full read/write over both local gateways and token- or sign-in-authenticated remote gateways.
 - **English defaults & caching:** Backend errors, labels, Web Dashboard UI, and Desktop UI all default to English (with Chinese following locale). Read routes use a **30-second profile-scoped TTL cache** (bypass with `?refresh=1`). Successful write routes invalidate the cache. Upstream failures fold into HTTP 200 `{"ok": false, "error": "...", "detail": "..."}`; error responses are never cached.
 
 ### Read Endpoints
@@ -146,7 +146,7 @@ All endpoints are mounted under `/api/plugins/kanboard/` through Hermes's `dashb
 | `GET /file/{file_id}` | Download task attachment as Base64 JSON payload |
 | `GET /project/{project_id}` | Deprecated v1 alias of `/board/{project_id}` |
 
-### Write Endpoints (Authorized Hermes Desktop Only; HTTP 403 from Web Dashboard)
+### Write Endpoints (Used by Hermes Desktop Over Local & Remote Gateways)
 
 | Route | Purpose |
 |---|---|
@@ -207,7 +207,7 @@ node --check desktop/plugin.js && node --check dashboard/dist/index.js
 ## Security Notes
 
 - No credentials, internal IP addresses, or personal data are stored in this repository. Agent tools read `KANBOARD_URL`, `KANBOARD_API_TOKEN`, and `KANBOARD_USER_ID` through `ctx.services.secrets`, and HTTP routes resolve them per request via `dashboard_backend` (`services.services.secrets`) with no `os.environ` fallback and per-profile cache isolation.
-- **Read-only Web surface vs Desktop writes:** The Web Dashboard (`dashboard/dist/index.js`) is read-only. All mutating HTTP endpoints are guarded server-side to require an authorized Hermes Desktop principal (native or hosted admission) and reject browser-originated requests (`Origin` / `Sec-Fetch-*` / `Cookie`) with HTTP 403, never trusting client-supplied custom headers.
+- **Read-only Web UI & subtask delete approval:** The Web Dashboard (`dashboard/dist/index.js`) is a read-only UI; Hermes Desktop supports full read/write over both local and token/sign-in remote gateways. Before an agent can delete a subtask via `kanboard_manage_subtask(action="delete")`, a `pre_tool_call` hook returns `RequestApproval` scoped to that specific subtask so human approval is required and an "always" grant never silently approves unrelated deletions.
 - **Redirect protection & isolated HTTP client:** JSON-RPC requests use a module-private `urllib.request` opener (never calling global `urllib.request.install_opener`) that refreshes automatically when proxy settings change and rejects all HTTP 3xx / off-origin redirects so HTTP Basic tokens cannot be forwarded to another host or port.
 - **Behavior & permissions disclosure:** Network requests are sent exclusively to the user-configured `KANBOARD_URL/jsonrpc.php` using HTTP Basic authentication (`jsonrpc:<KANBOARD_API_TOKEN>`). The plugin supports reading, creating, updating, and deleting projects, columns, swimlanes, categories, tasks, subtasks, comments, tags, links, and file attachments on the target Kanboard instance. No telemetry, no third-party hosts, no shell execution, and no background daemons.
 - **Disclaimer:** Unofficial community plugin for Kanboard and Hermes Agent. Not affiliated with or endorsed by the Kanboard project or Nous Research.

@@ -20,6 +20,24 @@ if "hermes_sdk" not in sys.modules:
         import hermes_sdk  # noqa: F401
     except ImportError:
         _sdk_mod = types.ModuleType("hermes_sdk")
+        _hooks_mod = types.ModuleType("hermes_sdk.hooks")
+
+        class _FakeRequestApproval:
+            def __init__(self, message=None, rule_key=None):
+                self.message = message
+                self.rule_key = rule_key
+
+        class _FakeHookToken:
+            def __init__(self, name):
+                self.name = name
+
+        class _FakeToolNamespace:
+            before_call = _FakeHookToken("pre_tool_call")
+
+        class _FakeSubscription:
+            def __init__(self, hook, callback):
+                self.hook = hook
+                self.callback = callback
 
         class _FakeTool:
             def __init__(self, fn, *, available=None, toolset=None, emoji="", requires_env=(), summary=""):
@@ -34,13 +52,19 @@ if "hermes_sdk" not in sys.modules:
         class _FakePlugin:
             def __init__(self):
                 self._tools = {}
+                self._subscriptions = []
 
             @property
             def tools(self):
                 return tuple(self._tools.values())
 
+            @property
+            def subscriptions(self):
+                return tuple(self._subscriptions)
+
             def include(self, other):
                 self._tools.update(other._tools)
+                self._subscriptions.extend(other._subscriptions)
 
             def tool(self, fn=None, **kwargs):
                 def _dec(callback):
@@ -49,10 +73,23 @@ if "hermes_sdk" not in sys.modules:
 
                 return _dec if fn is None else _dec(fn)
 
+            def on(self, hook, fn=None, **_kwargs):
+                def _dec(callback):
+                    self._subscriptions.append(_FakeSubscription(hook, callback))
+                    return callback
+
+                return _dec if fn is None else _dec(fn)
+
+        _hooks_mod.RequestApproval = _FakeRequestApproval  # type: ignore[attr-defined]
+        _hooks_mod.ToolProposed = object  # type: ignore[attr-defined]
         _sdk_mod.Plugin = _FakePlugin  # type: ignore[attr-defined]
         _sdk_mod.Services = object  # type: ignore[attr-defined]
         _sdk_mod.ToolCall = object  # type: ignore[attr-defined]
+        _sdk_mod.HookContext = object  # type: ignore[attr-defined]
+        _sdk_mod.tool = _FakeToolNamespace  # type: ignore[attr-defined]
+        _sdk_mod.hooks = _hooks_mod  # type: ignore[attr-defined]
         sys.modules["hermes_sdk"] = _sdk_mod
+        sys.modules["hermes_sdk.hooks"] = _hooks_mod
 
 ROOT = Path(__file__).resolve().parent.parent
 API_PATH = ROOT / "dashboard" / "plugin_api.py"

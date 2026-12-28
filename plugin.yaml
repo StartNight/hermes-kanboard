@@ -19,12 +19,13 @@ provides_tools:
   - kanboard_overview
   - kanboard_search_tasks
   - kanboard_update_task
-provides_hooks: []
+provides_hooks:
+  - pre_tool_call
 requires_env:
   - name: KANBOARD_URL
     description: "Kanboard base URL, e.g. http://your-kanboard:8080"
   - name: KANBOARD_API_TOKEN
     description: "Kanboard API token (created under Settings → API)"
   - name: KANBOARD_USER_ID
-    description: "Optional: Kanboard user id shown as “me” in 我的任务 (defaults to the first user)"
+    description: "Optional: Kanboard user id shown as 'me' in My tasks (defaults to the first user)"
     required: false
